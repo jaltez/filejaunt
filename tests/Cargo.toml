@@ -15,6 +15,9 @@ sha2 = "0.10"
 hex = "0.4"
 base64 = "0.22"
 flate2 = "1"
+# The harness drives signals and a pseudo-terminal for the interactive
+# consent / hidden-passphrase paths.
+libc = "0.2"
 
 [[test]]
 name = "cli_transfer"
@@ -27,6 +30,10 @@ path = "e2e/cli_tamper.rs"
 [[test]]
 name = "cli_gzip"
 path = "e2e/cli_gzip.rs"
+
+[[test]]
+name = "cli_consent"
+path = "e2e/cli_consent.rs"
 
 [[test]]
 name = "p3"

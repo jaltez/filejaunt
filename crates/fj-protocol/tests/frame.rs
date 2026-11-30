@@ -1,4 +1,4 @@
-//! Frame wire-format tests: roundtrip of all 12 types, malformed table,
+//! Frame wire-format tests: roundtrip of every type, malformed table,
 //! proptest fuzz-lite. `Frame::decode` must never panic.
 
 mod common;
@@ -65,7 +65,77 @@ fn all_frames() -> Vec<Frame> {
         },
         Frame::Done { file: 0 },
         Frame::Remove { file: 3 },
+        Frame::Bye,
+        Frame::Append(vec![sample_manifest().files[0].clone()]),
+        Frame::ManifestBegin {
+            total_len: 100_000,
+            parts: 3,
+        },
+        Frame::ManifestPart {
+            seq: 1,
+            data: b"{\"v\":1,\"files\":[]".to_vec(),
+        },
     ]
+}
+
+#[test]
+fn multipart_manifest_frames() {
+    let begin = Frame::ManifestBegin {
+        total_len: 0x0102_0304,
+        parts: 0x0506,
+    };
+    let wire = begin.encode_to_vec(9);
+    assert_eq!(wire[1], 0x10, "MANIFEST_BEGIN type");
+    assert_eq!(
+        &wire[12..],
+        &[4, 3, 2, 1, 6, 5],
+        "total_len u32 LE || parts u16 LE"
+    );
+    assert_eq!(u16::from_le_bytes([wire[2], wire[3]]), 0, "stream_id 0");
+    assert_eq!(Frame::decode(&wire).unwrap(), begin);
+
+    let part = Frame::ManifestPart {
+        seq: 0x0708,
+        data: b"raw json bytes".to_vec(),
+    };
+    let wire = part.encode_to_vec(11);
+    assert_eq!(wire[1], 0x11, "MANIFEST_PART type");
+    assert_eq!(&wire[12..14], &[8, 7], "seq u16 LE");
+    assert_eq!(&wire[14..], b"raw json bytes", "raw payload");
+    assert_eq!(Frame::decode(&wire).unwrap(), part);
+    // an empty part is structurally valid (the session rejects it)
+    let empty = Frame::ManifestPart {
+        seq: 0,
+        data: vec![],
+    };
+    assert_eq!(Frame::decode(&empty.encode_to_vec(0)).unwrap(), empty);
+
+    // payload must be exactly 6 bytes / at least the 2-byte seq
+    for n in [0usize, 5, 7, 8] {
+        let mut w = begin.encode_to_vec(0);
+        w.truncate(12);
+        w.extend(std::iter::repeat_n(0u8, n));
+        w[8..12].copy_from_slice(&(n as u32).to_le_bytes());
+        assert!(
+            Frame::decode(&w).is_err(),
+            "MANIFEST_BEGIN payload of {n} bytes"
+        );
+    }
+    for n in [0usize, 1] {
+        let mut w = part.encode_to_vec(0);
+        w.truncate(12);
+        w.extend(std::iter::repeat_n(0u8, n));
+        w[8..12].copy_from_slice(&(n as u32).to_le_bytes());
+        assert!(
+            Frame::decode(&w).is_err(),
+            "MANIFEST_PART payload of {n} bytes"
+        );
+    }
+    // truncation never panics
+    let good = part.encode_to_vec(0);
+    for cut in 0..good.len() {
+        assert!(Frame::decode(&good[..cut]).is_err());
+    }
 }
 
 #[test]

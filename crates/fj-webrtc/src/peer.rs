@@ -3,12 +3,20 @@
 //! - Offer/answer with ICE-gathering wait (`GATHER_TIMEOUT_MS`; continues
 //!   with whatever was gathered on timeout).
 //! - N ordered+reliable DataChannels labeled `fj-0..n-1` (offer side creates
-//!   them; answer side receives them via `on_data_channel`).
+//!   them; answer side receives them via `on_data_channel`). The answer side
+//!   only binds channels whose label is a canonical `fj-<n>` below the
+//!   negotiated count and not yet bound; anything else is closed and ignored,
+//!   so a hostile peer (or a p2 signaling MITM) cannot make the registry grow.
 //! - Frame callbacks per channel, backpressure via `buffered_amount()` (the
 //!   send loop waits until the queue drains; webrtc-rs 0.14 exposes the
 //!   async `buffered_amount()` so a timed poll of 10 ms is used around it).
+//!   Inbound frames go through the async callback awaited by the channel's
+//!   read loop: a callback that awaits on a bounded queue applies real
+//!   backpressure to the peer instead of buffering without limit.
 //! - Selected candidate type + basic stats for the UI badge.
 
+use std::collections::VecDeque;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -17,15 +25,25 @@ use tokio::sync::{Mutex, Notify};
 
 use webrtc::api::APIBuilder;
 use webrtc::api::media_engine::MediaEngine;
+use webrtc::data_channel::RTCDataChannel;
 use webrtc::data_channel::data_channel_init::RTCDataChannelInit;
 use webrtc::data_channel::data_channel_message::DataChannelMessage;
 use webrtc::ice_transport::ice_server::RTCIceServer;
 use webrtc::peer_connection::RTCPeerConnection;
 use webrtc::peer_connection::configuration::RTCConfiguration;
+use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
 use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 use webrtc::stats::{StatsReport, StatsReportType};
 
 use fj_protocol::{BACKPRESSURE_HIGH_BYTES, GATHER_TIMEOUT_MS};
+
+/// Upper bound on the bytes buffered for callbacks that are not installed
+/// yet. A peer that overshoots it is treated as dead.
+pub const EARLY_MAX_BYTES: usize = 4 << 20;
+
+/// How long a `Disconnected` peer connection has to come back before it is
+/// treated as dead (`Failed`/`Closed` are immediate).
+pub const DISCONNECT_GRACE: Duration = Duration::from_secs(10);
 
 /// STUN/TURN configuration.
 #[derive(Debug, Clone, Default)]
@@ -68,23 +86,107 @@ pub struct Stats {
     pub candidate: Option<String>,
 }
 
-type FrameCb = Arc<dyn Fn(Vec<u8>) + Send + Sync>;
+/// Per-frame callback: webrtc-rs awaits it in the channel's read loop.
+pub type FrameCb = Arc<dyn Fn(Vec<u8>) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
+/// Frames that arrived before a callback was installed, per channel.
+#[derive(Default)]
+struct Early {
+    queues: Vec<VecDeque<Vec<u8>>>,
+    bytes: usize,
+}
 
 /// State shared with channel callbacks (no Arc cycles with PeerHandle).
 struct PeerState {
-    channels: Mutex<Vec<Option<Arc<webrtc::data_channel::RTCDataChannel>>>>,
+    channels: Mutex<Vec<Option<Arc<RTCDataChannel>>>>,
     cbs: Mutex<Vec<Option<FrameCb>>>,
-    /// Frames that arrived before a callback was installed (or while the
-    /// registry was momentarily contended) are buffered here per channel and
-    /// flushed on install — a fast sender must never strand the receiver.
-    early: std::sync::Mutex<Vec<std::collections::VecDeque<Vec<u8>>>>,
+    early: std::sync::Mutex<Early>,
     expected: AtomicUsize,
     opened: AtomicUsize,
     connected: AtomicBool,
-    /// set when the connection dies (failed/closed/disconnected): sends and
-    /// waits fail fast instead of polling forever
+    /// the connection lost its pairs; `dead` follows after the grace period
+    disconnected: AtomicBool,
+    /// set when the connection dies (failed/closed, or disconnected for
+    /// longer than `DISCONNECT_GRACE`): sends and waits fail fast instead of
+    /// polling forever
     dead: AtomicBool,
     notify: Notify,
+}
+
+impl PeerState {
+    /// Buffer a frame for a channel whose callback is not installed yet.
+    /// Over `EARLY_MAX_BYTES` the frame is dropped and the peer marked dead.
+    fn stash_early(&self, idx: usize, bytes: Vec<u8>) {
+        let mut early = self.early.lock().unwrap();
+        if early.bytes + bytes.len() > EARLY_MAX_BYTES {
+            drop(early);
+            self.mark_dead();
+            return;
+        }
+        if idx >= early.queues.len() {
+            early.queues.resize_with(idx + 1, Default::default);
+        }
+        early.bytes += bytes.len();
+        early.queues[idx].push_back(bytes);
+    }
+
+    /// Take back everything buffered for `idx`.
+    fn take_early(&self, idx: usize) -> Vec<Vec<u8>> {
+        let mut early = self.early.lock().unwrap();
+        let Some(q) = early.queues.get_mut(idx) else {
+            return vec![];
+        };
+        let taken: Vec<Vec<u8>> = q.drain(..).collect();
+        early.bytes -= taken.iter().map(|b| b.len()).sum::<usize>();
+        taken
+    }
+
+    /// Bind a channel the peer announced: the label must be a canonical
+    /// `fj-<n>` with `n` below the expected count and that index must still
+    /// be free. Returns the index, leaving the channel in the registry.
+    async fn admit_channel(&self, dc: Arc<RTCDataChannel>) -> Option<usize> {
+        let idx = channel_index(dc.label(), self.expected.load(Ordering::SeqCst))?;
+        let mut channels = self.channels.lock().await;
+        if idx >= channels.len() {
+            channels.resize(idx + 1, None);
+        }
+        if channels[idx].is_some() {
+            return None;
+        }
+        channels[idx] = Some(dc);
+        Some(idx)
+    }
+
+    fn mark_dead(&self) {
+        self.dead.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    /// `RTCPeerConnectionState` changes: Failed/Closed are final at once;
+    /// Disconnected only after `DISCONNECT_GRACE` without a reconnect.
+    fn on_state(self: &Arc<Self>, st: RTCPeerConnectionState) {
+        match st {
+            RTCPeerConnectionState::Disconnected => {
+                self.disconnected.store(true, Ordering::SeqCst);
+                let state = Arc::clone(self);
+                tokio::spawn(async move {
+                    tokio::time::sleep(DISCONNECT_GRACE).await;
+                    if state.disconnected.load(Ordering::SeqCst) {
+                        state.mark_dead();
+                    }
+                });
+            }
+            RTCPeerConnectionState::Connected => {
+                self.connected.store(true, Ordering::SeqCst);
+                self.disconnected.store(false, Ordering::SeqCst);
+            }
+            RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed => {
+                self.disconnected.store(false, Ordering::SeqCst);
+                self.mark_dead();
+            }
+            _ => {}
+        }
+    }
 }
 
 pub struct PeerHandle {
@@ -106,8 +208,19 @@ pub enum PeerError {
 
 pub type PResult<T> = std::result::Result<T, PeerError>;
 
-fn channel_index(label: &str) -> Option<usize> {
-    label.strip_prefix("fj-")?.parse().ok()
+/// Parse a data channel label from the peer. Only exactly `fj-<n>` with a
+/// canonical decimal `n` (`0`..`expected - 1`: no sign, no leading zero, no
+/// whitespace) is accepted.
+fn channel_index(label: &str, expected: usize) -> Option<usize> {
+    let digits = label.strip_prefix("fj-")?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if digits.len() > 1 && digits.starts_with('0') {
+        return None;
+    }
+    let n: usize = digits.parse().ok()?;
+    (n < expected).then_some(n)
 }
 
 impl PeerHandle {
@@ -128,10 +241,11 @@ impl PeerHandle {
         let state = Arc::new(PeerState {
             channels: Mutex::new(vec![]),
             cbs: Mutex::new(vec![]),
-            early: std::sync::Mutex::new(vec![]),
+            early: std::sync::Mutex::new(Early::default()),
             expected: AtomicUsize::new(0),
             opened: AtomicUsize::new(0),
             connected: AtomicBool::new(false),
+            disconnected: AtomicBool::new(false),
             dead: AtomicBool::new(false),
             notify: Notify::new(),
         });
@@ -142,15 +256,9 @@ impl PeerHandle {
             pc.on_peer_connection_state_change(Box::new(move |st| {
                 let state = state.clone();
                 Box::pin(async move {
-                    use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
-                    if matches!(
-                        st,
-                        RTCPeerConnectionState::Failed
-                            | RTCPeerConnectionState::Closed
-                            | RTCPeerConnectionState::Disconnected
-                    ) {
-                        state.dead.store(true, Ordering::SeqCst);
-                        state.notify.notify_waiters();
+                    state.on_state(st);
+                    if std::env::var("FJ_DEBUG").is_ok() {
+                        eprintln!("[fj-debug pid={}] pc state: {st:?}", std::process::id());
                     }
                 })
             }));
@@ -160,11 +268,6 @@ impl PeerHandle {
             pc.on_ice_connection_state_change(Box::new(|st| {
                 Box::pin(async move {
                     eprintln!("[fj-debug pid={}] ice state: {st:?}", std::process::id());
-                })
-            }));
-            pc.on_peer_connection_state_change(Box::new(|st| {
-                Box::pin(async move {
-                    eprintln!("[fj-debug pid={}] pc state: {st:?}", std::process::id());
                 })
             }));
         }
@@ -182,13 +285,9 @@ impl PeerHandle {
                             dc.label()
                         );
                     }
-                    if let Some(idx) = channel_index(dc.label()) {
-                        wire_channel(&dc, idx, &state);
-                        let mut channels = state.channels.lock().await;
-                        if idx >= channels.len() {
-                            channels.resize(idx + 1, None);
-                        }
-                        channels[idx] = Some(dc.clone());
+                    match state.admit_channel(Arc::clone(&dc)).await {
+                        Some(idx) => wire_channel(&dc, idx, &state),
+                        None => reject_channel(dc),
                     }
                 })
             }));
@@ -298,9 +397,15 @@ impl PeerHandle {
     }
 
     /// Install a frame callback for channel `ch` (binary messages only) and
-    /// flush any frames that arrived before installation.
-    pub async fn on_frame(&self, ch: usize, cb: impl Fn(Vec<u8>) + Send + Sync + 'static) {
-        let cb: FrameCb = Arc::new(cb);
+    /// deliver the frames that arrived before installation. The callback is
+    /// awaited in the channel's read loop, so an awaiting callback pauses
+    /// that channel until it returns.
+    pub async fn on_frame<F, Fut>(&self, ch: usize, cb: F)
+    where
+        F: Fn(Vec<u8>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let cb: FrameCb = Arc::new(move |bytes| Box::pin(cb(bytes)));
         {
             let mut cbs = self.state.cbs.lock().await;
             if ch >= cbs.len() {
@@ -308,11 +413,10 @@ impl PeerHandle {
             }
             cbs[ch] = Some(cb.clone());
         }
-        let early = self.state.early.lock().unwrap();
-        if let Some(q) = early.get(ch) {
-            for bytes in q.iter() {
-                cb(bytes.clone());
-            }
+        // frames are only stashed while no callback is installed, so this
+        // drains everything that was queued and leaves nothing behind
+        for bytes in self.state.take_early(ch) {
+            cb(bytes).await;
         }
     }
 
@@ -344,7 +448,8 @@ impl PeerHandle {
         }
     }
 
-    /// True once the connection failed/closed/disconnected.
+    /// True once the connection failed, closed, or stayed disconnected for
+    /// longer than `DISCONNECT_GRACE`.
     pub fn is_dead(&self) -> bool {
         self.state.dead.load(Ordering::SeqCst)
     }
@@ -394,55 +499,50 @@ impl PeerHandle {
     }
 }
 
+/// Close a channel the peer announced with an unexpected label (or a
+/// duplicate index). It is closed again once open, because a channel that has
+/// not opened yet has no stream to reset.
+fn reject_channel(dc: Arc<RTCDataChannel>) {
+    let opener = Arc::clone(&dc);
+    dc.on_open(Box::new(move || {
+        let dc = Arc::clone(&opener);
+        Box::pin(async move {
+            let _ = dc.close().await;
+        })
+    }));
+    tokio::spawn(async move {
+        let _ = dc.close().await;
+    });
+}
+
 /// Wire open/message handlers of a data channel into shared state.
-fn wire_channel(
-    dc: &Arc<webrtc::data_channel::RTCDataChannel>,
-    idx: usize,
-    state: &Arc<PeerState>,
-) {
+fn wire_channel(dc: &Arc<RTCDataChannel>, idx: usize, state: &Arc<PeerState>) {
     {
         let state = state.clone();
-        let dc2 = dc.clone();
         dc.on_open(Box::new(move || {
             let state = state.clone();
             Box::pin(async move {
                 state.opened.fetch_add(1, Ordering::SeqCst);
                 state.connected.store(true, Ordering::SeqCst);
                 state.notify.notify_waiters();
-                let _ = dc2;
             })
         }));
     }
     {
         let state = state.clone();
         dc.on_message(Box::new(move |msg: DataChannelMessage| {
-            if !msg.is_string {
-                let bytes = msg.data.to_vec();
-                match state.cbs.try_lock() {
-                    Ok(guard) => {
-                        if let Some(cb) = guard.get(idx).cloned().flatten() {
-                            drop(guard);
-                            cb(bytes);
-                        } else {
-                            // callback not yet installed: buffer for the
-                            // install-time flush
-                            let mut early = state.early.lock().unwrap();
-                            if idx >= early.len() {
-                                early.resize_with(idx + 1, Default::default);
-                            }
-                            early[idx].push_back(bytes);
-                        }
-                    }
-                    Err(_) => {
-                        let mut early = state.early.lock().unwrap();
-                        if idx >= early.len() {
-                            early.resize_with(idx + 1, Default::default);
-                        }
-                        early[idx].push_back(bytes);
-                    }
+            let state = state.clone();
+            Box::pin(async move {
+                if msg.is_string {
+                    return;
                 }
-            }
-            Box::pin(async {})
+                let bytes = msg.data.to_vec();
+                let cb = state.cbs.lock().await.get(idx).cloned().flatten();
+                match cb {
+                    Some(cb) => cb(bytes).await,
+                    None => state.stash_early(idx, bytes),
+                }
+            })
         }));
     }
 }
@@ -473,18 +573,138 @@ fn selected_candidate_type(report: &StatsReport) -> Option<String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn channel_labels_are_canonical_and_bounded() {
+        let expected = 4;
+        // every negotiated channel is accepted
+        for n in 0..expected {
+            assert_eq!(channel_index(&format!("fj-{n}"), expected), Some(n));
+        }
+        // out of range / huge (would resize the registry to n+1 before)
+        assert_eq!(channel_index("fj-4", expected), None);
+        assert_eq!(channel_index("fj-4294967296", expected), None);
+        assert_eq!(
+            channel_index("fj-1073741824", expected),
+            None,
+            "the reported 8 GiB label"
+        );
+        assert_eq!(channel_index("fj-18446744073709551616", expected), None);
+        // not canonical decimal
+        for bad in [
+            "fj-+1", "fj--1", "fj-01", "fj- 1", "fj-1 ", "fj-1x", "fj-", "fj-0x1",
+        ] {
+            assert_eq!(channel_index(bad, expected), None, "{bad:?}");
+        }
+        // not our naming at all
+        for bad in ["0", "fj0-1", "FJ-1", "fj_1", "", "fj-١"] {
+            assert_eq!(channel_index(bad, expected), None, "{bad:?}");
+        }
+        // nothing is negotiated yet
+        assert_eq!(channel_index("fj-0", 0), None);
+    }
+
+    #[tokio::test]
+    async fn duplicate_channel_index_is_rejected() {
+        let a = PeerHandle::new(&IceConfig::default()).await.unwrap();
+        let _offer = a.create_offer(2).await.unwrap();
+        let dcs: Vec<Arc<RTCDataChannel>> = a
+            .state
+            .channels
+            .lock()
+            .await
+            .iter()
+            .map(|c| c.clone().expect("created"))
+            .collect();
+        a.state.channels.lock().await.clear();
+        a.state.expected.store(2, Ordering::SeqCst);
+        assert_eq!(a.state.admit_channel(Arc::clone(&dcs[0])).await, Some(0));
+        assert_eq!(
+            a.state.admit_channel(Arc::clone(&dcs[0])).await,
+            None,
+            "the same index twice is refused"
+        );
+        assert_eq!(a.state.admit_channel(Arc::clone(&dcs[1])).await, Some(1));
+        assert_eq!(
+            a.state.channels.lock().await.len(),
+            2,
+            "registry never exceeds the expected count"
+        );
+        a.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn early_buffer_is_bounded() {
+        let state = PeerState {
+            channels: Mutex::new(vec![]),
+            cbs: Mutex::new(vec![]),
+            early: std::sync::Mutex::new(Early::default()),
+            expected: AtomicUsize::new(1),
+            opened: AtomicUsize::new(0),
+            connected: AtomicBool::new(false),
+            disconnected: AtomicBool::new(false),
+            dead: AtomicBool::new(false),
+            notify: Notify::new(),
+        };
+        let half = vec![0u8; EARLY_MAX_BYTES / 2];
+        state.stash_early(0, half.clone());
+        state.stash_early(0, half.clone());
+        assert!(!state.dead.load(Ordering::SeqCst));
+        // one byte over the cap: dropped and the peer is dead
+        state.stash_early(0, vec![0u8; EARLY_MAX_BYTES / 2 + 1]);
+        assert!(state.dead.load(Ordering::SeqCst));
+        assert_eq!(state.early.lock().unwrap().queues[0].len(), 2);
+        // draining releases the whole budget
+        assert_eq!(state.take_early(0).len(), 2);
+        assert_eq!(state.early.lock().unwrap().bytes, 0);
+        assert!(state.take_early(0).is_empty());
+        assert!(state.take_early(7).is_empty());
+    }
+
+    #[tokio::test]
+    async fn early_frames_flush_once_and_are_cleared() {
+        let a = PeerHandle::new(&IceConfig::default()).await.unwrap();
+        // callback installed after frames were already buffered
+        a.state.stash_early(0, b"first".to_vec());
+        a.state.stash_early(0, b"second".to_vec());
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
+        a.on_frame(0, move |bytes| {
+            let tx = tx.clone();
+            async move {
+                tx.send(bytes).await.unwrap();
+            }
+        })
+        .await;
+        assert_eq!(rx.try_recv().unwrap(), b"first");
+        assert_eq!(rx.try_recv().unwrap(), b"second");
+        assert!(a.state.early.lock().unwrap().bytes == 0);
+        // a second install must not replay them
+        let (tx2, mut rx2) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
+        a.on_frame(0, move |bytes| {
+            let tx = tx2.clone();
+            async move {
+                tx.send(bytes).await.unwrap();
+            }
+        })
+        .await;
+        assert!(rx2.try_recv().is_err(), "early queue was drained");
+        a.close().await.unwrap();
+    }
+
     #[tokio::test]
     async fn loopback_4_channels() {
         let a = PeerHandle::new(&IceConfig::default()).await.unwrap();
         let b = PeerHandle::new(&IceConfig::default()).await.unwrap();
-        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
         // CLI ordering: callbacks registered AFTER pairing (like the engine)
         let offer = a.create_offer(4).await.unwrap();
         let answer = b.accept_offer(&offer, 4).await.unwrap();
         for ch in 0..4 {
             let tx = tx.clone();
             b.on_frame(ch, move |bytes| {
-                let _ = tx.send(bytes);
+                let tx = tx.clone();
+                async move {
+                    let _ = tx.send(bytes).await;
+                }
             })
             .await;
         }
@@ -496,18 +716,15 @@ mod tests {
             let msg = format!("{ch}:{i}").into_bytes();
             a.send_backpressured(ch, msg).await.unwrap();
         }
-        let chans = tokio::task::spawn_blocking(move || {
-            let mut seen = std::collections::HashSet::new();
-            for _ in 0..40 {
-                if let Ok(m) = rx.recv_timeout(Duration::from_secs(15)) {
-                    seen.insert(m[0] as char);
-                }
-            }
-            seen
-        })
-        .await
-        .unwrap();
-        assert_eq!(chans.len(), 4, "all 4 channels delivered: {chans:?}");
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..40 {
+            let m = tokio::time::timeout(Duration::from_secs(15), rx.recv())
+                .await
+                .expect("frame arrives")
+                .expect("channel open");
+            seen.insert(m[0] as char);
+        }
+        assert_eq!(seen.len(), 4, "all 4 channels delivered: {seen:?}");
         a.close().await.unwrap();
         b.close().await.unwrap();
     }
@@ -517,11 +734,12 @@ mod tests {
         let a = PeerHandle::new(&IceConfig::default()).await.unwrap();
         let b = PeerHandle::new(&IceConfig::default()).await.unwrap();
 
-        // NOTE: frame callbacks must never block (they run on runtime
-        // threads); bridge out via a non-blocking std channel.
-        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
         b.on_frame(0, move |bytes| {
-            let _ = tx.send(bytes);
+            let tx = tx.clone();
+            async move {
+                let _ = tx.send(bytes).await;
+            }
         })
         .await;
 
@@ -536,16 +754,151 @@ mod tests {
         a.send_backpressured(0, b"hello filejaunt".to_vec())
             .await
             .unwrap();
-        let got = tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(10)))
+        let got = tokio::time::timeout(Duration::from_secs(10), rx.recv())
             .await
-            .expect("join")
-            .expect("frame arrives");
+            .expect("frame arrives")
+            .expect("channel open");
         assert_eq!(got, b"hello filejaunt");
 
         let cand = a.selected_candidate_type().await;
         assert!(
             cand.as_deref().is_none_or(|c| c == "host"),
             "host candidates only (no STUN), got {cand:?}"
+        );
+        a.close().await.unwrap();
+        b.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unexpected_channel_labels_are_ignored_and_connection_still_works() {
+        // b declares two channels; a offers those two plus hostile extras
+        // (huge index, non-canonical, duplicate) which b must refuse
+        let a = PeerHandle::new(&IceConfig::default()).await.unwrap();
+        let b = PeerHandle::new(&IceConfig::default()).await.unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+        let _first = a.create_offer(2).await.unwrap();
+        for label in ["fj-1073741824", "fj-+1", "fj-01", "fj-1 "] {
+            let init = RTCDataChannelInit {
+                ordered: Some(true),
+                ..Default::default()
+            };
+            let _extra = a.pc.create_data_channel(label, Some(init)).await.unwrap();
+        }
+        // renegotiate: the extra channels ride a second offer
+        let offer = {
+            let o = a.pc.create_offer(None).await.unwrap();
+            a.pc.set_local_description(o).await.unwrap();
+            a.wait_gathering().await;
+            a.pc.local_description().await.unwrap().sdp
+        };
+        let answer = b.accept_offer(&offer, 2).await.unwrap();
+        for ch in 0..2 {
+            let tx = tx.clone();
+            b.on_frame(ch, move |bytes| {
+                let tx = tx.clone();
+                async move {
+                    let _ = tx.send(bytes).await;
+                }
+            })
+            .await;
+        }
+        a.set_answer(&answer).await.unwrap();
+        a.wait_channels_open(Duration::from_secs(10)).await.unwrap();
+        b.wait_channels_open(Duration::from_secs(10)).await.unwrap();
+        for i in 0..6u32 {
+            let ch = (i as usize) % 2;
+            a.send_backpressured(ch, format!("{ch}:{i}").into_bytes())
+                .await
+                .unwrap();
+        }
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..6 {
+            let m = tokio::time::timeout(Duration::from_secs(15), rx.recv())
+                .await
+                .expect("frame arrives")
+                .expect("channel open");
+            seen.insert(m[0] as char);
+        }
+        assert_eq!(seen.len(), 2, "both negotiated channels deliver: {seen:?}");
+        // b bound exactly the negotiated channels, whatever arrived besides
+        let bound = b.state.channels.lock().await.len();
+        assert_eq!(bound, 2, "registry stays at the negotiated size");
+        assert_eq!(b.state.opened.load(Ordering::SeqCst), 2);
+        a.close().await.unwrap();
+        b.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stalled_callback_backpressures_the_sender() {
+        // the consumer stops reading after one frame: the awaited callback
+        // parks the read loop, so the sender's queue must back up instead
+        // of the receiver buffering everything
+        let a = PeerHandle::new(&IceConfig::default()).await.unwrap();
+        let b = PeerHandle::new(&IceConfig::default()).await.unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
+        let offer = a.create_offer(1).await.unwrap();
+        let answer = b.accept_offer(&offer, 1).await.unwrap();
+        b.on_frame(0, move |bytes| {
+            let tx = tx.clone();
+            async move {
+                let _ = tx.send(bytes).await;
+            }
+        })
+        .await;
+        a.set_answer(&answer).await.unwrap();
+        a.wait_channels_open(Duration::from_secs(10)).await.unwrap();
+        b.wait_channels_open(Duration::from_secs(10)).await.unwrap();
+
+        let frame = vec![7u8; 16 * 1024];
+        let mut send = Box::pin(a.send_backpressured(0, frame.clone()));
+        let mut sent = 0usize;
+        let stalled = loop {
+            tokio::select! {
+                r = &mut send => {
+                    r.unwrap();
+                    sent += 1;
+                    if sent > 4096 {
+                        break false;
+                    }
+                    send = Box::pin(a.send_backpressured(0, frame.clone()));
+                }
+                // one send not completing for 5 s: the receiver stopped
+                // reading and the transport is full
+                _ = tokio::time::sleep(Duration::from_secs(5)) => break true,
+            }
+        };
+        assert!(
+            stalled && sent < 4096,
+            "the parked read loop must stall the sender after a bounded number of frames (sent {sent})"
+        );
+
+        // draining the consumer releases the pending send and every frame
+        // arrives exactly once
+        let got = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&got);
+        tokio::spawn(async move {
+            while let Some(m) = rx.recv().await {
+                assert_eq!(m.len(), 16 * 1024);
+                counter.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(15), &mut send)
+            .await
+            .expect("the pending send completes once the consumer reads")
+            .unwrap();
+        sent += 1;
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while got.load(Ordering::SeqCst) < sent {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("every sent frame is delivered");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            got.load(Ordering::SeqCst),
+            sent,
+            "nothing lost, nothing duplicated"
         );
         a.close().await.unwrap();
         b.close().await.unwrap();

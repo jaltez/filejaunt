@@ -32,6 +32,8 @@ export class RelayChannel {
   onGone: ((reason: string) => void) | null = null;
 
   private readonly ws: WebSocket;
+  /** Resolves once the socket has fully closed (the room slot is released). */
+  readonly closed: Promise<void>;
   private peerJoined = false;
   private gone = false;
   private readonly blobs: string[] = [];
@@ -40,8 +42,13 @@ export class RelayChannel {
 
   private constructor(ws: WebSocket) {
     this.ws = ws;
+    const { promise, resolve } = Promise.withResolvers<void>();
+    this.closed = promise;
     ws.onmessage = (ev) => this.onFrame(String(ev.data));
-    ws.onclose = () => this.bye('relay connection closed');
+    ws.onclose = () => {
+      resolve();
+      this.bye('relay connection closed');
+    };
     ws.onerror = () => this.bye('relay connection error');
   }
 
@@ -116,8 +123,11 @@ export class RelayChannel {
     this.sendJson({ t: 'msg', data: text });
   }
 
+  /** Teardown: pending waitPeer/nextBlob promises reject (a stale exchange
+   *  must unwind at once, not sit in the room until its timer fires). */
   close(): void {
     this.silence();
+    this.rejectWaiters(new Error('relay closed'));
     try {
       this.ws.close();
     } catch {
@@ -125,7 +135,7 @@ export class RelayChannel {
     }
   }
 
-  /** Stop firing callbacks without touching pending state (teardown). */
+  /** Stop firing callbacks (teardown); pending waits are left alone. */
   private silence(): void {
     this.gone = true;
     this.onGone = null;
@@ -166,7 +176,9 @@ export class RelayChannel {
         break;
       }
       case 'peer-left':
-        this.bye('peer left the room');
+        // before anyone joined, whoever left was not the peer we wait for
+        // (a superseded channel of ours clearing its slot): keep waiting
+        if (this.peerJoined) this.bye('peer left the room');
         break;
       case 'error':
         this.bye(`relay error: ${v.msg ?? 'unknown'}`);
@@ -179,7 +191,12 @@ export class RelayChannel {
   private bye(reason: string): void {
     if (this.gone) return;
     this.gone = true;
-    const err = new Error(reason);
+    this.rejectWaiters(new Error(reason));
+    this.onGone?.(reason);
+    this.onGone = null;
+  }
+
+  private rejectWaiters(err: Error): void {
     for (const w of this.peerWaiters.splice(0)) {
       clearTimeout(w.timer);
       w.reject(err);
@@ -189,7 +206,5 @@ export class RelayChannel {
       this.blobWait.reject(err);
       this.blobWait = null;
     }
-    this.onGone?.(reason);
-    this.onGone = null;
   }
 }

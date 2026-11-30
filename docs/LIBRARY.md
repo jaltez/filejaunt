@@ -27,6 +27,7 @@ const jaunt = await Jaunt.create({
     text: (line) => appendText(line),
     path: (info) => setBadge(info),
     download: (name, blob) => offerDownload(name, blob),
+    confirmReceive: (info) => askUser(info),
     doctor: (result) => showDoctor(result.detail),
     reset: () => clearSessionViews(),
   },
@@ -48,9 +49,13 @@ Give `Jaunt.create` a `getRelay()` returning a self-hosted
 [`fj-relay`](../crates/fj-relay) WebSocket URL and pairing collapses to a
 single `fj-<room8>-<words>` code: the sender gets it through the
 `pairingCode` event (and `jaunt.pair(code)` accepts it on the receiver);
-the blobs cross through the relay room automatically. The room id is
-SHA-256(canonical passphrase) truncated to 8 hex — the relay cannot invert
-it and sees ciphertext only. After pairing both sides receive a `checksum`
+the blobs cross through the relay room automatically. The room id is the
+first 8 hex of SHA-256(Argon2id(canonical passphrase, fixed salt)), so a
+leaked room id is a slowed-down (memory-hard) verifier, not a cheap one. The
+relay sees the room id and the opaque pairing blobs: with `privatePairing`
+they are ciphertext, while the default mode carries the offer SDP in clear
+inside blob-1. The transfer frames themselves are always AES-GCM under
+SPAKE2-derived keys. After pairing both sides receive a `checksum`
 event (`"XXXX XXXX"` from K_confirm): matching values rule out a MITM in
 the signaling path, so surface them next to each other. An empty/absent
 `getRelay` keeps the paste-blob flow exactly as above.
@@ -82,10 +87,10 @@ A secure context is required (HTTPS, or `localhost`). WebRTC and
 | `restart()` | Re-pair the same session with a new receiver (same passphrase). |
 | `sendText(text)` | Send one text message; resolves `false` if not connected. |
 | `togglePause(id)`, `cancel(id)` | Per-file queue control (sender). |
-| `setDir(handle)` | Save through a `FileSystemDirectoryHandle`. |
+| `setDir(handle)` | Receive into a `FileSystemDirectoryHandle`. The host must provide `events.confirmReceive`: collisions and hidden entries need explicit consent, and without the hook nothing is written (the session fails). |
 | `diagnose(stunUrls)` | STUN probe; also reported via the `doctor` event. |
 | `pathInfo()` | `{ kind, text, detail }` for the current link. |
-| `destroy()` | Close the transport and timers. |
+| `destroy()` | Close the transport and timers and drop this tab's private-storage session data. |
 | `hook` | Live debug state (`state`, `files`, `sid`, `receipts`, ...). |
 
 `SendOptions`: `words` (4–12), `privatePairing` (4-paste mode, no clear SDP),
@@ -104,6 +109,7 @@ A secure context is required (HTTPS, or `localhost`). WebRTC and
 | `pairingCode` | The one-line `fj-<room8>-<words>` code (relay sender). |
 | `checksum` | `"XXXX XXXX"` verification checksum (relay pairing, both sides). |
 | `files` | `FileView[]`: name, size, progress, wire bytes, verified, paused. |
+| `confirmReceive` | Folder receive consent: `{ files, totalBytes, collisions, hidden }` → `Promise<boolean>`, called before the first byte is written. `false` (or a missing hook) fails the session and writes nothing. |
 | `text` | A text message received from the peer. |
 | `path` | Connection path info, updated about once a second. |
 | `download` | A verified file is ready as a `Blob`. |
@@ -118,5 +124,10 @@ cd web && node build.mjs
 ```
 
 `build.mjs` emits both `dist/fj.js` (library) and `dist/filejaunt.html`
-(reference app, one self-contained file). `scripts/publish-app.sh` copies
-`fj.js` into the website checkout and refreshes its `sha256` sidecar.
+(reference app, one self-contained file), writes `dist/fj.js.sha256` and
+`dist/filejaunt.html.sha256` over the exact bytes, stamps the version and
+commit on the first line of both artifacts (`export const FJ_BUILD` in
+`fj.js`), and refuses a WASM build older than `crates/fj-wasm/src` or
+`crates/fj-protocol/src` (`FJ_ALLOW_STALE_WASM=1` overrides).
+`scripts/publish-app.sh` requires a clean tree and wasm-pack 0.15.1, prints
+both hashes and copies the sidecars next to `fj.js`.

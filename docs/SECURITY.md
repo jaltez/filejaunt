@@ -9,7 +9,7 @@ Based on §4 of `SEED.md`. Guarantees and non-guarantees, no marketing.
 | Network observer (ISP, Wi-Fi) | Mandatory DTLS on the DataChannel + a per-frame AES-256-GCM layer of our own (PAKE-derived keys) |
 | The channel carrying the blob (chat, proxy) | SPAKE2: rewriting the blob without the passphrase yields no usable keys; SDP substitution is detected by the HELO fingerprint (HMAC-SHA256 over offer+answer+sid with K_confirm) |
 | Attacker retransmitting blobs | Sees ciphertext only; does not know K_root (CDH) |
-| Web server hosting the app | Single self-contained artifact with a published sha256 (`dist/filejaunt.html.sha256`); no CDN, no update channel |
+| Web server hosting the app | The reference artifact is one self-contained file with sha256 sidecars (`dist/filejaunt.html.sha256`, `dist/fj.js.sha256`) and no update channel; the first line of each built artifact names the version and commit it was built from. The hosted instance (filejaunt.com) is a separate deployment with its own headers/CDN — see its own repository |
 | TURN relay (opt-in) | Second AES-GCM layer per chunk; the relay sees DTLS but the app does not depend on that negotiation |
 | The other endpoint | Per-file receipt: SHA-256 + HMAC (K_receipt live, K_pf offline) verifiable with the passphrase |
 
@@ -38,7 +38,8 @@ pairing happens).
   rides in the header `seq`, so a re-delivered frame decrypts fine; chunk
   replays are deduplicated by bitmap and APPEND replays are idempotent, but
   the protocol does not reject replayed frames from a peer that already
-  paired.
+  paired. Receipts are idempotent on the sender: a repeated RECEIPT for a
+  settled file changes nothing.
 - **Exported receipts**: `mac` (K_receipt) no longer travels in exported
   receipt files — only the passphrase-bound `macpf` (see D2). Old receipts
   carrying a stray `mac` still verify.
@@ -48,17 +49,22 @@ pairing happens).
 - PAKE online: 3 failed attempts per sid in receiver memory
   (`SEC_ATTEMPT_LIMIT`). In the CLI the limit is per process (each run is
   one attempt); in the web the limiter lives in the tab's `FjCore`
-  instance. A HELO/SDP failure counts the same as a PAKE failure.
+  instance. A HELO/SDP failure counts the same as a PAKE failure. The sid
+  is chosen by the initiator, so the limit bounds guesses against a given
+  session, not a peer that rotates sids; the ~77 bits of a 6-word
+  generated passphrase are what make online guessing infeasible.
 - Manifests strictly validated (traversal-proof names/paths,
   `PATH_REJECTED` + abort). The glue never writes outside the outdir.
 - Session snapshots contain NO key material; keys are re-derived from the
   passphrase on every reconnect (epoch+1 ⇒ fresh nonces).
 - Restrictive CSP in the web app; zero fetch/XHR; hashed single file.
 
-- Relay `FJ_TRUSTED_PROXIES` (default `1`): how many reverse-proxy hops in
-  front of the relay are trusted to append honest `X-Forwarded-For`
-  entries. Set `0` for direct exposure (the header is then ignored); set it
-  to the hop count behind more proxy layers.
+- Relay `FJ_TRUSTED_PROXIES` (default `0`: `X-Forwarded-For` is ignored,
+  safe for direct exposure). Set it to the number of reverse-proxy hops in
+  front of the relay; those proxies must append honest `X-Forwarded-For`
+  entries, and the relay reads the entry that many positions from the END
+  of the joined header lines. IPv6 clients are keyed by /64 for the per-IP
+  caps; any non-integer value aborts startup.
 - Input blob cap 512 KiB (`MAX_BLOB_INPUT`): larger pasted blobs are
   rejected before any base64/gzip work (core, CLI, and web alike).
 - Relay per-peer outbound queue bounded at 32 messages / 256 KiB — a slow
@@ -67,11 +73,33 @@ pairing happens).
 - File names: unconditional Windows-hostile rules on every platform — no
   `:` (NTFS ADS), no trailing `.`/space, no DOS reserved stems (`CON`,
   `PRN`, `AUX`, `NUL`, `COM1-9`, `LPT1-9`).
+- Receiver consent: the CLI prints the file list (count, total size, hidden
+  and colliding entries, free-space warning) and writes nothing until the
+  user answers `y` (or `--yes` was given); the web library requires a host
+  `confirmReceive` hook before writing into a picked folder. Bytes go to
+  `<name>.fjpart` and are renamed to the final name only after the final
+  hash verifies.
+- Live share is opt-in: APPEND/REMOVE/BYE are gated on BOTH peers
+  advertising the capability in HELO, and the CLI advertises it only with
+  `--live`.
+- Resume: the receiver announces every unverified file, verifies complete
+  ones, and re-sends receipts for files it already verified; a sender that
+  already holds every receipt settles right after the handshake.
 
 ## Reporting policy
 
-Report vulnerabilities via a private issue / security advisory on this
-repository. No bounty; courtesy response within 7 days.
+Report vulnerabilities through GitHub's private vulnerability reporting
+("Report a vulnerability" on the repository's Security tab); do not open
+public issues for security problems. Acknowledgement and a first response
+within 7 days, coordinated disclosure, no bounty. Security fixes ship in a
+patch release whose notes carry a "Security" section.
+
+| Version | Supported |
+|:--|:--|
+| 0.2.x | yes |
+| older | no |
+
+Releases are not signed yet; signed releases (minisign) are planned.
 
 ## Platform notes
 
@@ -93,13 +121,16 @@ repository. No bounty; courtesy response within 7 days.
 
 ```sh
 git checkout <tag> && cargo build --release --locked -p fj-cli
-scripts/publish-app.sh          # prints the HTML sha256
-(cd web/dist && sha256sum -c filejaunt.html.sha256)
+scripts/publish-app.sh          # clean tree + wasm-pack 0.15.1 required;
+                                # prints the commit and the sha256 of fj.js and filejaunt.html
+(cd web/dist && sha256sum -c fj.js.sha256 filejaunt.html.sha256)
 ```
 
 CI runs fmt + clippy(-D warnings) + tests + fuzz-smoke + wasm parity +
-supply-chain (cargo-deny advisories+licenses). Guided cargo-fuzz runs are
-documented in the README Testing section.
+supply-chain (cargo-deny advisories+bans+licenses+sources on both
+workspaces, plus a weekly scheduled run) with every cargo command `--locked`
+and the toolchain pinned. Guided cargo-fuzz runs are documented in the
+README Testing section.
 
 ## Documented deviations from SEED/plan
 

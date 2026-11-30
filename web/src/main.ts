@@ -12,6 +12,8 @@ type Role = 'sender' | 'receiver';
 let jaunt: Jaunt;
 let role: Role | null = null;
 let lastPassphrase = '';
+/** Object URLs behind #downloads: revoked when the session they belong to ends. */
+const downloadUrls: string[] = [];
 
 function iceConfig(): IceConfig {
   const stun = ui
@@ -88,12 +90,18 @@ async function boot(): Promise<void> {
       path: (info) => renderBadge(info),
       download: (name, blob) => {
         const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = name;
-        a.textContent = `download ${name}`;
-        a.rel = 'noopener';
-        ui.qs<HTMLElement>('#files').append(a);
+        downloadUrls.push(url);
+        ui.addDownload(name, url);
+      },
+      confirmReceive: async (info) => {
+        // the user picked this folder: a prompt only when something is at stake
+        if (!info.collisions.length && !info.hidden.length) return true;
+        const groups = [
+          `Receive ${info.files} file(s), ${fmtBytes(info.totalBytes)} into the chosen folder?`,
+          info.collisions.length ? `\nAlready there — OVERWRITTEN:\n${info.collisions.map((n) => `  ${n}`).join('\n')}` : '',
+          info.hidden.length ? `\nHIDDEN entries (dot-prefixed):\n${info.hidden.map((n) => `  ${n}`).join('\n')}` : '',
+        ].filter(Boolean);
+        return window.confirm(groups.join('\n'));
       },
       doctor: (r) => {
         ui.qs<HTMLElement>('#doctor-out').textContent = r.detail;
@@ -102,6 +110,9 @@ async function boot(): Promise<void> {
         ui.qs<HTMLElement>('#files').replaceChildren();
         ui.qs<HTMLElement>('#queue').replaceChildren();
         ui.qs<HTMLElement>('#video').classList.add('hide');
+        // a new session drops the previous one's links (its files go with it)
+        for (const url of downloadUrls.splice(0)) URL.revokeObjectURL(url);
+        ui.clearDownloads();
       },
     },
   });

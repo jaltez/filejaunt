@@ -4,59 +4,85 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    # weekly supply-chain sweep: advisories land without any push
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# one run at a time per event + ref; a newer push cancels the older run
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
 
+# Third-party actions are pinned to full commit SHAs, resolved with
+# `git ls-remote https://github.com/<owner>/<repo> <tag>` (annotated tags are
+# pinned to the peeled commit, `<tag>^{}`). Bump = re-resolve the tag.
+# Toolchain: rust-toolchain.toml pins 1.100.0 (+ wasm32 target, rustfmt,
+# clippy); dtolnay's per-version branches hard-code the version.
 jobs:
   rust:
     runs-on: ubuntu-latest
+    timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
         with:
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: scripts/gen-fixtures.sh
       - run: cargo fmt --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
       # build the exact profile the e2e harness runs, then run it
-      - run: cargo build --workspace --release
-      - run: cargo test --workspace --release -- --ignored --test-threads=1
-
+      - run: cargo build --workspace --release --locked
+      - run: cargo test --workspace --release --locked -- --ignored --test-threads=1
 
   wasm:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
         with:
           targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
-      - uses: jetli/wasm-pack-action@v0.4.0
-      - run: wasm-pack build crates/fj-wasm --target web --out-dir pkg --out-name filejaunt_wasm
-      - run: wasm-pack test --node crates/fj-wasm
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: jetli/wasm-pack-action@0d096b08b4e5a7de8c28de67e11e945404e9eefa # v0.4.0
+        with:
+          version: v0.15.1
+      - run: wasm-pack build crates/fj-wasm --target web --out-dir pkg --out-name filejaunt_wasm -- --locked
+      - run: wasm-pack test --node crates/fj-wasm --locked
 
   web:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
         with:
           targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
-      - uses: jetli/wasm-pack-action@v0.4.0
-      - uses: actions/setup-node@v4
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: jetli/wasm-pack-action@0d096b08b4e5a7de8c28de67e11e945404e9eefa # v0.4.0
+        with:
+          version: v0.15.1
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 20
-      - run: cargo build -p fj-cli
+      - run: cargo build -p fj-cli --locked
       - run: npm ci
         working-directory: web
       - run: npx tsc --noEmit
         working-directory: web
       - run: node build.mjs
         working-directory: web
+      # the sidecars must match the emitted bytes
+      - run: sha256sum -c fj.js.sha256 filejaunt.html.sha256
+        working-directory: web/dist
       - run: npm ci
         working-directory: e2e
       - run: npx playwright install --with-deps chromium firefox
@@ -66,10 +92,13 @@ jobs:
 
   supply-chain:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: taiki-e/install-action@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
-          tool: cargo-deny
-      - run: cargo deny check advisories bans licenses sources
+          tool: cargo-deny@0.22.2
+      - run: cargo deny --locked check advisories bans licenses sources
+      # the fuzz workspace has its own lockfile and dependency graph
+      - run: cargo deny --manifest-path fuzz/Cargo.toml --locked check advisories bans licenses sources

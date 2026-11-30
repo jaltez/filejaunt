@@ -43,7 +43,7 @@ sequenceDiagram
 
 ```sh
 # web library + reference app
-cargo install wasm-pack
+cargo install wasm-pack --version 0.15.1 --locked
 wasm-pack build crates/fj-wasm --target web --out-dir pkg --out-name filejaunt_wasm
 cd web && npm install && node build.mjs
 # dist/fj.js          DOM-free library (ESM, wasm inlined); see docs/LIBRARY.md
@@ -68,6 +68,9 @@ pairing code (or passphrase): fj-9f3a2b41-word-one-...   # paste the one line, d
 
 Default pairing = passphrase (voice/second channel) + two paste blobs; no
 server involved and LAN sessions use host candidates only (`--stun none`).
+`receive` prints the file list and asks for consent before writing anything;
+non-interactive runs need `--yes`. Live share (files added or removed after
+the first list) is off unless `--live` is passed.
 With a relay, pairing collapses to a single one-line code: the room id rides
 in the code and the blobs travel through the relay encrypted — the relay
 sees only the room id and ciphertext. Both sides also print an 8-hex
@@ -78,13 +81,19 @@ checksum to compare, which detects a MITM in the signaling path.
 ```sh
 docker build -t fj-relay .          # repo root: distroless image, non-root
 docker run -p 8088:8088 fj-relay    # wss://your-host/ws behind your proxy
+# behind exactly one reverse proxy that appends X-Forwarded-For:
+docker run -e FJ_TRUSTED_PROXIES=1 -p 127.0.0.1:8088:8088 fj-relay
 ```
 
-Put TLS on it (any reverse proxy; Dokploy's Traefik just works) and let the
-proxy append the client IP to `X-Forwarded-For` — the relay reads the LAST
-hop for its abuse caps: 8 concurrent sockets per IP, 20 000 total, 10 000
-rooms (2 peers each, idle rooms reaped after 10 min). No state, no config,
-no env vars; `GET /healthz` answers `ok` for uptime checks.
+Put TLS on it (any reverse proxy; Dokploy's Traefik just works). The relay
+ignores `X-Forwarded-For` by default (`FJ_TRUSTED_PROXIES` unset or `0`), so
+a directly exposed relay cannot be handed a fresh per-IP bucket by a forged
+header. Behind a proxy set `FJ_TRUSTED_PROXIES=1` (trusted hop count): the
+relay then reads that entry from the END of the joined `X-Forwarded-For`
+lines; any non-integer value aborts startup. Abuse caps: 8 concurrent
+sockets per IP (IPv6 by /64), 20 000 total, 10 000 rooms (2 peers each,
+idle rooms reaped after 10 min). No state, no config beyond that one
+variable; `GET /healthz` answers `ok` for uptime checks.
 
 ## Feature status
 

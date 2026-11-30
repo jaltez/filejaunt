@@ -28,16 +28,38 @@ fn fuzz_smoke_frame_and_envelope() {
         }
     }
 
-    // 2) structured inputs: valid frame prefix + random tail
-    let head = Frame::Text("seed".into()).encode_to_vec(1);
-    for _ in 0..4_000 {
+    // 2) structured inputs: valid frame prefix + random tail, for the text
+    //    frame and the multi-part MANIFEST control frames
+    let heads = [
+        Frame::Text("seed".into()).encode_to_vec(1),
+        Frame::ManifestBegin {
+            total_len: 100_000,
+            parts: 3,
+        }
+        .encode_to_vec(1),
+        Frame::ManifestPart {
+            seq: 1,
+            data: b"{\"v\":1,\"files\":[".to_vec(),
+        }
+        .encode_to_vec(1),
+    ];
+    for i in 0..4_000 {
         let tail_len = (xorshift(&mut state) % 64) as usize;
-        let mut data = head.clone();
-        data.truncate((xorshift(&mut state) as usize) % head.len().max(1));
+        let mut data = heads[i % heads.len()].clone();
+        data.truncate((xorshift(&mut state) as usize) % data.len().max(1));
         for _ in 0..tail_len {
             data.push(xorshift(&mut state) as u8);
         }
         let _ = Frame::decode(&data);
+        // a decoded multi-part frame must re-encode and decode identically
+        if let Ok(f @ (Frame::ManifestBegin { .. } | Frame::ManifestPart { .. })) =
+            Frame::decode(&data)
+        {
+            assert!(
+                matches!(Frame::decode(&f.encode_to_vec(7)), Ok(g) if g == f),
+                "multi-part frame must round-trip: {f:?}"
+            );
+        }
     }
 
     // 3) mutated valid envelope: flip bytes inside the base64 body

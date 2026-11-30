@@ -11,7 +11,12 @@
 //!  1 = raw attacker bytes -> on_frame of a paired, pre-HELO responder
 //!      (decrypt failure must surface as SEC_PAKE_FAILED, not a panic)
 //!  2 = scripted: record stream building properly-encrypted attacker frames
-//!      (responder is the receiver under attack) + outbound API calls
+//!      (responder is the receiver under attack) + outbound API calls. The
+//!      records cover every frame type incl. MANIFEST_BEGIN/MANIFEST_PART
+//!      (random and well-formed, with the honest MANIFEST withheld half the
+//!      time so the assembler is reachable) and a restore + resume of both
+//!      sides. Every scripted input first proves the crafted key
+//!      authenticates (see `assert_authenticates`).
 //!  3 = arbitrary string -> Session::restore
 use fj_protocol::crypto::{self, Dir, Key32};
 use fj_protocol::frame::Frame;
@@ -24,10 +29,17 @@ use fj_protocol_fuzz::{fake_sha256, hex_decode, Rd, ANSWER_SDP, OFFER_SDP, TEST_
 use libfuzzer_sys::fuzz_target;
 
 const MAX_RECORDS: usize = 200;
+/// Header counter of the N5 probe frame; honest senders never reach it.
+const PROBE_COUNTER: u32 = u32::MAX;
+const PROBE_TEXT: &str = "n5 probe";
+/// SDPs of the resumed (epoch + 1) pairing.
+const OFFER_SDP2: &str = "v=0\r\no=- 1 3 IN IP4 127.0.0.1\r\ns=filejaunt-fuzz-offer-resumed\r\n";
+const ANSWER_SDP2: &str = "v=0\r\no=- 2 4 IN IP4 127.0.0.1\r\ns=filejaunt-fuzz-answer-resumed\r\n";
 
 /// Pair a fresh initiator + responder (same shape as tests/common/mod.rs,
-/// p2 mode, fixed sid). Setup failures end the input, not the fuzzer.
-fn pair() -> Option<(Session, Session)> {
+/// p2 mode, fixed sid) and return the passphrase with them. Setup failures
+/// end the input, not the fuzzer.
+fn pair() -> Option<(Session, Session, String)> {
     let mut limiter = AttemptLimiter::new();
     let (mut ini, passphrase, blob1) = Session::initiator_new(SessionOpts {
         words: 6,
@@ -41,7 +53,7 @@ fn pair() -> Option<(Session, Session)> {
     let (rsp, blob2) =
         Session::responder_join(&blob1, &passphrase, ANSWER_SDP, &mut limiter).ok()?;
     ini.initiator_accept(&blob2).ok()?;
-    Some((ini, rsp))
+    Some((ini, rsp, passphrase))
 }
 
 /// Cross-deliver actions: every Send goes to the peer's real ingest path.
@@ -56,8 +68,26 @@ fn deliver(dst: &mut Session, actions: Vec<Action>) {
 /// Build an attacker-controlled frame, encrypt it with the REAL initiator
 /// direction key (epoch 0) and feed it to the responder's ingest path.
 /// Per D4 the nonce counter rides in the header seq field, so any counter
-/// value produces a well-formed frame the decrypt layer must accept.
-fn craft(rsp: &mut Session, ini: &mut Session, key: &Key32, frame: &Frame, counter: u32) {
+/// value produces a well-formed frame the decrypt layer must accept. Every
+/// Send in the responder's actions is cross-delivered to the initiator.
+fn craft(
+    rsp: &mut Session,
+    ini: &mut Session,
+    key: &Key32,
+    frame: &Frame,
+    counter: u32,
+) {
+    craft_returning(rsp, ini, key, frame, counter);
+}
+
+/// `craft` that hands the responder's actions back (for assertions).
+fn craft_returning(
+    rsp: &mut Session,
+    ini: &mut Session,
+    key: &Key32,
+    frame: &Frame,
+    counter: u32,
+) -> Vec<Action> {
     let mut plain = Vec::new();
     frame.encode(&mut plain, counter);
     let mut header = [0u8; 12];
@@ -73,14 +103,34 @@ fn craft(rsp: &mut Session, ini: &mut Session, key: &Key32, frame: &Frame, count
     let mut wire = plain[..12].to_vec();
     wire.extend_from_slice(&ct);
     let actions = rsp.on_frame(&wire).unwrap_or_default();
-    deliver(ini, actions);
+    deliver(ini, actions.clone());
+    actions
 }
 
-/// Initiator->responder direction key for epoch 0 from the test accessor.
+/// Initiator->responder direction key for epoch 0. `k_root_hex_for_test`
+/// already IS K_root (N5): it feeds `derive_dir_key` directly. Deriving a
+/// root from it again, as this harness used to, yields a key no honest
+/// frame was ever sealed with, so every crafted frame died in the AEAD and
+/// the state machine was never fuzzed with authenticated input.
 fn peer_key(ini: &Session) -> Option<Key32> {
     let hex = ini.k_root_hex_for_test()?;
-    let root = crypto::derive_root(&hex_decode(&hex), &TEST_SID);
+    let root = Key32::new(hex_decode(&hex).try_into().ok()?);
     Some(crypto::derive_dir_key(&root, &TEST_SID, Dir::InitiatorToResponder, 0))
+}
+
+/// N5 proof, run on every scripted input: the crafted frame must clear the
+/// AEAD and reach the state machine. With a wrong key `on_frame` answers
+/// `Fail { PROTO_MALFORMED, "frame authentication failed" }` instead, and
+/// this assertion aborts the fuzzer.
+fn assert_authenticates(rsp: &mut Session, ini: &mut Session, key: &Key32) {
+    let actions = craft_returning(rsp, ini, key, &Frame::Text(PROBE_TEXT.into()), PROBE_COUNTER);
+    assert!(
+        actions
+            .iter()
+            .any(|a| matches!(a, Action::EmitText(t) if t == PROBE_TEXT)),
+        "peer_key does not authenticate honest frames; crafted input never \
+         reaches the state machine: {actions:?}"
+    );
 }
 
 fn entry(r: &mut Rd) -> FileEntry {
@@ -103,7 +153,7 @@ fn entry(r: &mut Rd) -> FileEntry {
 }
 
 fn mode_raw(data: &[u8], open_channel: bool) {
-    let Some((mut ini, mut rsp)) = pair() else { return };
+    let Some((mut ini, mut rsp, _pass)) = pair() else { return };
     if open_channel {
         let a = ini.on_channel_open();
         let b = rsp.on_channel_open();
@@ -114,8 +164,12 @@ fn mode_raw(data: &[u8], open_channel: bool) {
 }
 
 fn mode_scripted(data: &[u8]) {
-    let Some((mut ini, mut rsp)) = pair() else { return };
+    let Some((mut ini, mut rsp, pass)) = pair() else { return };
     let mut r = Rd::new(data);
+
+    // half the inputs never deliver the honest MANIFEST, so crafted
+    // MANIFEST_BEGIN/MANIFEST_PART records reach an empty assembler
+    let honest_manifest = r.u8() & 1 == 0;
 
     // attacker-influenced sender file set (invalid names just fail set_files)
     let n = (r.u8() % 5) as usize;
@@ -142,17 +196,24 @@ fn mode_scripted(data: &[u8]) {
 
     let a = ini.on_channel_open();
     let b = rsp.on_channel_open();
-    deliver(&mut rsp, a);
+    for act in a {
+        if let Action::Send(w) = act
+            && (honest_manifest || w.get(1) == Some(&0x01))
+        {
+            let _ = rsp.on_frame(&w);
+        }
+    }
     deliver(&mut ini, b);
 
     let Some(key) = peer_key(&ini) else { return };
+    assert_authenticates(&mut rsp, &mut ini, &key);
 
     for _ in 0..MAX_RECORDS {
         if r.done() {
             break;
         }
         let counter = r.u32();
-        match r.u8() % 21 {
+        match r.u8() % 25 {
             0 => {
                 let data = r.bytes(2048).to_vec();
                 craft(&mut rsp, &mut ini, &key,
@@ -262,6 +323,58 @@ fn mode_scripted(data: &[u8]) {
                     let _ = restored.snapshot();
                 }
                 let _ = Session::restore(&r.str(256));
+            }
+            21 => {
+                craft(&mut rsp, &mut ini, &key,
+                    &Frame::ManifestBegin { total_len: r.u32(), parts: r.u16() }, counter)
+            }
+            22 => {
+                let data = r.bytes(64 * 1024).to_vec();
+                craft(&mut rsp, &mut ini, &key, &Frame::ManifestPart { seq: r.u16(), data }, counter)
+            }
+            23 => {
+                // well-formed multi-part MANIFEST of fuzzed entries
+                let files = (0..r.u8() % 4).map(|_| entry(&mut r)).collect();
+                let m = Manifest {
+                    v: 1,
+                    sid: "42".repeat(16),
+                    epoch: r.u32(),
+                    gzip: GzipPolicy::Off,
+                    files,
+                    total: r.u64(),
+                    live: r.u8() & 1 == 1,
+                };
+                if let Ok(json) = serde_json::to_vec(&m) {
+                    let mut frames = vec![Frame::ManifestBegin {
+                        total_len: json.len() as u32,
+                        parts: json.len().div_ceil(fj_protocol::MANIFEST_INLINE_MAX) as u16,
+                    }];
+                    for (seq, data) in json.chunks(fj_protocol::MANIFEST_INLINE_MAX).enumerate() {
+                        frames.push(Frame::ManifestPart { seq: seq as u16, data: data.to_vec() });
+                    }
+                    for f in &frames {
+                        craft(&mut rsp, &mut ini, &key, f, counter);
+                    }
+                }
+            }
+            24 => {
+                // both sides restore + resume (epoch +1): the resume
+                // handshake (bitmaps, re-sent receipts, fresh keys)
+                let (snap_i, snap_r) = (ini.snapshot(), rsp.snapshot());
+                if let (Ok(mut ini2), Ok(mut rsp2)) =
+                    (Session::restore(&snap_i), Session::restore(&snap_r))
+                    && let Ok(blob1) = ini2.resume_initiator(&pass, OFFER_SDP2)
+                    && let Ok(blob2) =
+                        rsp2.resume_responder(&blob1, &pass, ANSWER_SDP2, &mut AttemptLimiter::new())
+                    && ini2.initiator_accept(&blob2).is_ok()
+                {
+                    let a = ini2.on_channel_open();
+                    let b = rsp2.on_channel_open();
+                    deliver(&mut rsp2, a);
+                    deliver(&mut ini2, b);
+                    let _ = ini2.snapshot();
+                    let _ = rsp2.snapshot();
+                }
             }
             _ => {
                 // outbound actions on the responder

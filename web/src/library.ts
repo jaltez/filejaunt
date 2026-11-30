@@ -19,6 +19,7 @@ export type {
   JauntRole,
   JauntState,
   ManifestFileJson,
+  ReceiveInfo,
   SendOptions,
   SenderStartResult,
   ShareEntry,

@@ -7,6 +7,9 @@ export type Bytes = Uint8Array<ArrayBuffer>;
 
 export interface Sink {
   writeChunk(index: number, chunkSize: number, data: Bytes): Promise<void>;
+  /** Commit everything written so far; the sink stays writable. Must be
+   *  awaited before any snapshot claiming these chunks exists on disk. */
+  flush(): Promise<void>;
   close(): Promise<void>;
   /** Read a bounded range (streaming verification; never load whole files). */
   readSlice(offset: number, length: number): Promise<Bytes>;
@@ -44,6 +47,21 @@ export interface FjWritable {
   close(): Promise<void>;
 }
 
+/** Folder mode pre-write report: entries that would replace a file already
+ *  in the picked directory, and entries whose name or folder path is
+ *  dot-prefixed (hidden in most file managers). */
+export interface ReceiveCheck {
+  collisions: string[];
+  hidden: string[];
+}
+
+const FLUSH_CHUNKS = 128;
+
+/** Manifest-style entry to its path relative to the picked directory. */
+function target(e: { name: string; path: string }): string {
+  return e.path ? `${e.path}/${e.name}` : e.name;
+}
+
 function newBytes(n: number): Bytes {
   return new Uint8Array(new ArrayBuffer(n));
 }
@@ -76,17 +94,22 @@ class DirSink implements Sink {
     await w.write({ type: 'write', position: index * chunkSize, data });
     // OPFS writables are transactional: an abrupt page death discards
     // everything since the last close(). Commit every 128 chunks (2 MiB) so
-    // committed data always runs ahead of the 256-chunk snapshot cadence.
-    if (++this.sinceFlush >= 128) {
-      this.sinceFlush = 0;
-      await w.close();
-      this.writable = null;
-    }
+    // a crash loses little; the engine flushes before every snapshot.
+    if (++this.sinceFlush >= FLUSH_CHUNKS) await this.flush();
+  }
+
+  /** close() on the stream is the commit: it swaps the pending data into
+   *  place. The next write reopens over the committed bytes. */
+  async flush(): Promise<void> {
+    const w = this.writable;
+    if (!w) return;
+    this.writable = null;
+    this.sinceFlush = 0;
+    await w.close();
   }
 
   async close(): Promise<void> {
-    await this.writable?.close();
-    this.writable = null;
+    await this.flush();
   }
 
   async readSlice(offset: number, length: number): Promise<Bytes> {
@@ -112,6 +135,10 @@ class MemorySink implements Sink {
 
   async writeChunk(index: number, _chunkSize: number, data: Bytes): Promise<void> {
     this.parts[index] = data;
+  }
+
+  async flush(): Promise<void> {
+    /* nothing to commit */
   }
 
   async close(): Promise<void> {
@@ -149,6 +176,8 @@ class MemorySink implements Sink {
 }
 
 export class ReceiverStore {
+  private readonly written = new Set<string>();
+
   private constructor(
     readonly sid: string,
     private readonly dir: FjDirHandle | null,
@@ -182,10 +211,61 @@ export class ReceiverStore {
     }
     const fh = await d.getFileHandle(entry.name, { create: true });
     const where = this.mode === 'opfs' ? `private storage: filejaunt-${this.sid}/` : '';
-    return new DirSink(
-      fh,
-      `${where}${entry.path ? entry.path + '/' : ''}${entry.name}`,
-      entry.size,
-    );
+    this.written.add(target(entry));
+    return new DirSink(fh, `${where}${target(entry)}`, entry.size);
+  }
+
+  /** True once this session wrote the target, or the host consented to it. */
+  isWritten(entry: { name: string; path: string }): boolean {
+    return this.written.has(target(entry));
+  }
+
+  /** Record the host's consent for every entry. */
+  markWritten(entries: { name: string; path: string }[]): void {
+    for (const e of entries) this.written.add(target(e));
+  }
+
+  /** Folder mode only: which of `entries` would overwrite what is already
+   *  there, and which are hidden. Private storage (OPFS/memory) is this
+   *  origin's own: it never prompts, so there is nothing to inspect. */
+  async inspect(entries: { name: string; path: string }[]): Promise<ReceiveCheck> {
+    const collisions: string[] = [];
+    const hidden: string[] = [];
+    if (!this.dir || this.mode !== 'fsa') return { collisions, hidden };
+    for (const e of entries) {
+      const rel = target(e);
+      if (e.name.startsWith('.') || e.path.split('/').some((p) => p.startsWith('.'))) hidden.push(rel);
+      let d = this.dir;
+      try {
+        // no create: a missing folder or file throws NotFoundError — the
+        // target is free
+        for (const part of e.path.split('/').filter(Boolean)) d = await d.getDirectoryHandle(part);
+        await d.getFileHandle(e.name);
+      } catch (err) {
+        const name = (err as DOMException)?.name;
+        if (name === 'NotFoundError') continue;
+        // a folder squatting on the file's name (TypeMismatchError) makes
+        // the write fail: count it; a lost permission or anything else
+        // cannot be judged here, so the check refuses to vouch for it
+        if (name !== 'TypeMismatchError') throw err;
+      }
+      collisions.push(rel);
+    }
+    return { collisions, hidden };
+  }
+
+  /** Ephemeral by construction: drop this session's private directory. A
+   *  picked folder is the user's — never touched. */
+  async remove(): Promise<void> {
+    if (this.mode !== 'opfs' || !this.dir) return;
+    try {
+      const storage = navigator.storage as unknown as {
+        getDirectory(): Promise<FileSystemDirectoryHandle>;
+      };
+      const root = await storage.getDirectory();
+      await root.removeEntry(`filejaunt-${this.sid}`, { recursive: true });
+    } catch {
+      /* already gone, or storage unavailable */
+    }
   }
 }

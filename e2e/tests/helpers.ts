@@ -30,17 +30,27 @@ export function sha256Hex(bytes: Uint8Array): string {
 
 /** Deterministic pseudo-random file on the sender's #file-input. */
 export async function attachRandomFile(page: Page, name: string, size: number, seed: number): Promise<string> {
+  return (await attachRandomFiles(page, [{ name, size, seed }]))[0];
+}
+
+/** Several deterministic pseudo-random files in one #file-input change (one
+ *  session). Returns their sha256 in order. */
+export async function attachRandomFiles(
+  page: Page,
+  specs: { name: string; size: number; seed: number }[],
+): Promise<string[]> {
   const handle = await page.evaluateHandle(
-    ({ name, size, seed, src }) => {
-      const arr = new Uint8Array(size);
+    ({ specs, src }) => {
       const fill = eval(`(${src})`) as (s: number, a: Uint8Array) => void;
-      fill(seed, arr);
-      const file = new File([arr], name);
       const dt = new DataTransfer();
-      dt.items.add(file);
+      for (const { name, size, seed } of specs) {
+        const arr = new Uint8Array(size);
+        fill(seed, arr);
+        dt.items.add(new File([arr], name));
+      }
       return dt;
     },
-    { name, size, seed, src: PRNG_FILL_SRC },
+    { specs, src: PRNG_FILL_SRC },
   );
   await page.$eval(
     '#file-input',
@@ -50,7 +60,7 @@ export async function attachRandomFile(page: Page, name: string, size: number, s
     },
     handle,
   );
-  return sha256Hex(prngFill(seed, size));
+  return specs.map(({ size, seed }) => sha256Hex(prngFill(seed, size)));
 }
 
 /** Attach an existing file (Node-side bytes) to the sender's #file-input. */
@@ -172,4 +182,95 @@ export function watchConsole(page: Page): string[] {
   });
   page.on('pageerror', (e) => problems.push(`pageerror: ${String(e)}`));
   return problems;
+}
+
+// -- receiver-side private storage (OPFS + IndexedDB), read from the page ----
+
+type OpfsRoot = { getDirectory(): Promise<FileSystemDirectoryHandle> };
+
+/** Entry names directly under the page's private storage root ("name/" for directories). */
+export async function opfsEntries(page: Page): Promise<string[]> {
+  return page.evaluate(async () => {
+    const root = await (navigator.storage as unknown as OpfsRoot).getDirectory();
+    const names: string[] = [];
+    for await (const e of root.values()) names.push(e.kind === 'directory' ? `${e.name}/` : e.name);
+    return names.sort();
+  });
+}
+
+/** Bytes of a file in the page's private storage ("dir/sub/name"); null when absent. */
+export async function opfsRead(page: Page, path: string): Promise<Buffer | null> {
+  const bytes = await page.evaluate(async (path) => {
+    const root = await (navigator.storage as unknown as OpfsRoot).getDirectory();
+    let dir = root;
+    const parts = path.split('/');
+    const name = parts.pop() ?? '';
+    try {
+      for (const part of parts) dir = await dir.getDirectoryHandle(part);
+      const file = await (await dir.getFileHandle(name)).getFile();
+      return [...new Uint8Array(await file.arrayBuffer())];
+    } catch (e) {
+      if ((e as DOMException).name === 'NotFoundError') return null;
+      throw e;
+    }
+  }, path);
+  return bytes && Buffer.from(bytes);
+}
+
+export async function opfsWrite(page: Page, path: string, bytes: Uint8Array): Promise<void> {
+  await page.evaluate(
+    async ({ path, bytes }) => {
+      const root = await (navigator.storage as unknown as OpfsRoot).getDirectory();
+      let dir = root;
+      const parts = path.split('/');
+      const name = parts.pop() ?? '';
+      for (const part of parts) dir = await dir.getDirectoryHandle(part, { create: true });
+      const w = await (await dir.getFileHandle(name, { create: true })).createWritable();
+      await w.write(new Uint8Array(bytes));
+      await w.close();
+    },
+    { path, bytes: bytes as unknown as number[] },
+  );
+}
+
+function idbAll(page: Page, op: 'keys' | 'get' | 'put', args: { key?: string; value?: string }): Promise<unknown> {
+  return page.evaluate(
+    ({ op, args }) => {
+      const { promise, resolve, reject } = Promise.withResolvers<unknown>();
+      const req = indexedDB.open('filejaunt', 1);
+      req.onupgradeneeded = () => {
+        if (!req.result.objectStoreNames.contains('sessions')) req.result.createObjectStore('sessions');
+      };
+      req.onerror = () => reject(req.error);
+      req.onsuccess = () => {
+        const db = req.result;
+        const store = db.transaction('sessions', op === 'put' ? 'readwrite' : 'readonly').objectStore('sessions');
+        const r = op === 'keys' ? store.getAllKeys() : op === 'get' ? store.get(args.key) : store.put(args.value, args.key);
+        r.onsuccess = () => {
+          db.close();
+          resolve(op === 'keys' ? (r.result as IDBValidKey[]).map(String) : r.result);
+        };
+        r.onerror = () => {
+          db.close();
+          reject(r.error);
+        };
+      };
+      return promise;
+    },
+    { op, args },
+  );
+}
+
+/** Keys of the IndexedDB store holding session snapshots. */
+export async function idbKeys(page: Page): Promise<string[]> {
+  return (await idbAll(page, 'keys', {})) as string[];
+}
+
+/** Raw snapshot record for `sid` (null when absent). */
+export async function idbGet(page: Page, key: string): Promise<string | null> {
+  return (await idbAll(page, 'get', { key })) as string | null;
+}
+
+export async function idbPut(page: Page, key: string, value: string): Promise<void> {
+  await idbAll(page, 'put', { key, value });
 }

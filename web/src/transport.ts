@@ -64,6 +64,8 @@ export class Transport {
   private constructor(pc: RTCPeerConnection, private readonly channelCount: number) {
     this.pc = pc;
     pc.addEventListener('connectionstatechange', () => {
+      // our own close() is teardown, not a drop the engine must hear about
+      if (this.closed) return;
       if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected' || pc.connectionState === 'closed') {
         this.onClosed?.();
       }
@@ -73,27 +75,37 @@ export class Transport {
   /** Sender side: create N data channels BEFORE the offer, then gather. */
   static async offerer(cfg: IceConfig, channels: number): Promise<Transport> {
     const pc = new RTCPeerConnection(rtcConfig(cfg));
-    const t = new Transport(pc, channels);
-    for (let i = 0; i < channels; i++) {
-      const ch = pc.createDataChannel(`fj-${i}`, { ordered: true });
-      t.wire(ch);
+    try {
+      const t = new Transport(pc, channels);
+      for (let i = 0; i < channels; i++) {
+        const ch = pc.createDataChannel(`fj-${i}`, { ordered: true });
+        t.wire(ch);
+      }
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      await gather(pc);
+      return t;
+    } catch (e) {
+      pc.close(); // a half-built connection must not outlive the failure
+      throw e;
     }
-    const offer = await pc.createOffer();
-    await pc.setLocalDescription(offer);
-    await gather(pc);
-    return t;
   }
 
   /** Receiver side: apply the offer, answer, gather. Channels arrive inbound. */
   static async answerer(cfg: IceConfig, offerSdp: string): Promise<Transport> {
     const pc = new RTCPeerConnection(rtcConfig(cfg));
-    const t = new Transport(pc, 1);
-    pc.ondatachannel = (e) => t.wire(e.channel);
-    await pc.setRemoteDescription({ type: 'offer', sdp: offerSdp });
-    const answer = await pc.createAnswer();
-    await pc.setLocalDescription(answer);
-    await gather(pc);
-    return t;
+    try {
+      const t = new Transport(pc, 1);
+      pc.ondatachannel = (e) => t.wire(e.channel);
+      await pc.setRemoteDescription({ type: 'offer', sdp: offerSdp });
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      await gather(pc);
+      return t;
+    } catch (e) {
+      pc.close(); // a half-built connection must not outlive the failure
+      throw e;
+    }
   }
 
   get offerSdp(): string {

@@ -6,8 +6,10 @@
 #
 # Behind Dokploy's Traefik: expose port 8088, route relay.example.com → 8088;
 # Traefik terminates TLS (clients then use wss://) and appends the client IP
-# to X-Forwarded-For, which the relay uses for its per-IP connection cap.
-FROM rust:1-slim-bookworm AS build
+# to X-Forwarded-For. The relay ignores that header unless told how many
+# proxy hops to trust — behind exactly one proxy run:
+#   docker run -e FJ_TRUSTED_PROXIES=1 -p 127.0.0.1:8088:8088 fj-relay
+FROM rust:1.100.0-slim-bookworm AS build
 WORKDIR /src
 
 # workspace manifests first: dependency layers stay cached across code changes
@@ -16,13 +18,13 @@ COPY .cargo .cargo
 COPY crates crates
 COPY tests tests
 
-# rust:1 already tracks the latest stable: drop the toolchain pin or rustup
-# would download a second "stable" toolchain inside the build
+# the image already carries the pinned toolchain; drop the pin file so rustup
+# does not try to install its rustfmt/clippy components inside the build
 RUN rm -f rust-toolchain.toml
 
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
-    cargo build --release -p fj-relay \
+    cargo build --release --locked -p fj-relay \
     && cp target/release/fj-relay /fj-relay
 
 # glibc runtime only: no shell, no package manager, runs as nonroot

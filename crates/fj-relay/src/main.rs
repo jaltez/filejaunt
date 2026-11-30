@@ -18,13 +18,17 @@
 //! rooms (with no connected peers) reaped after 10 minutes idle, per-peer
 //! outbound queue bounded (32 msgs / 256 KiB — slow peers are dropped, never
 //! buffered), join timeout 30 s, 20 joins/min/IP. Run behind a
-//! TLS-terminating reverse proxy in production (clients use wss://).
+//! TLS-terminating reverse proxy in production (clients use wss://) and set
+//! `FJ_TRUSTED_PROXIES` to its hop count: by default (unset/0) the relay
+//! ignores `X-Forwarded-For`, so a directly exposed relay cannot be handed a
+//! fresh per-IP bucket by a forged header.
 
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::env::VarError;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -74,6 +78,36 @@ fn try_deliver(p: &Peer, line: &str) -> bool {
             true
         }
         Err(_) => false,
+    }
+}
+
+impl Registry {
+    /// Reserve a connection slot for `ip` (a `bucket_ip` key). Nothing is
+    /// recorded on refusal: a zero-count entry per refused address would let
+    /// an attacker rotating source addresses grow `peers_by_ip` without bound.
+    fn admit(&mut self, ip: IpAddr) -> bool {
+        let per_ip = self.peers_by_ip.get(&ip).copied().unwrap_or(0);
+        if per_ip >= MAX_PEERS_PER_IP || self.total_peers >= MAX_TOTAL_PEERS {
+            eprintln!(
+                "refusing socket from {ip}: per-ip {per_ip}, total {}",
+                self.total_peers
+            );
+            return false;
+        }
+        *self.peers_by_ip.entry(ip).or_insert(0) += 1;
+        self.total_peers += 1;
+        true
+    }
+
+    /// Give the slot back — on every path (socket closed, upgrade failed).
+    fn release(&mut self, ip: IpAddr) {
+        self.total_peers = self.total_peers.saturating_sub(1);
+        if let Some(n) = self.peers_by_ip.get_mut(&ip) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                self.peers_by_ip.remove(&ip);
+            }
+        }
     }
 }
 
@@ -132,7 +166,8 @@ impl Room {
 struct AppState {
     registry: Arc<Mutex<Registry>>,
     /// F3: how many reverse proxy hops in front of this relay are trusted
-    /// to have appended honest X-Forwarded-For entries.
+    /// to have appended honest X-Forwarded-For entries (0, the default:
+    /// the header is ignored).
     trusted_proxies: usize,
 }
 
@@ -182,22 +217,143 @@ async fn reap(state: AppState) {
     }
 }
 
-/// Client IP behind `trusted` reverse proxies (F3). X-Forwarded-For lists
-/// hops in order, each proxy appending the address it saw; with `trusted`
-/// trusted proxies, the entry `trusted` positions from the END was appended
-/// by the outermost trusted proxy and names the hop it received the request
-/// from — a client cannot move itself anywhere but the FRONT of the list.
-/// `trusted == 0` ignores the header entirely (direct deployment).
-fn client_ip(headers: &HeaderMap, sock: SocketAddr, trusted: usize) -> IpAddr {
-    if trusted == 0 {
-        return sock.ip();
-    }
+/// F3: why `X-Forwarded-For` was not used for attribution.
+#[derive(Debug, PartialEq)]
+enum Attribution {
+    /// `trusted == 0`: the header is ignored by configuration.
+    Ignored,
+    /// `trusted > 0` but the header cannot be trusted (the reason is logged,
+    /// rate limited): the socket address stands in for the client.
+    Fallback(&'static str),
+}
+
+/// Every `X-Forwarded-For` entry: all header lines joined in order, trimmed.
+fn xff_entries(headers: &HeaderMap) -> impl Iterator<Item = &[u8]> {
     headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').nth_back(trusted - 1))
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or_else(|| sock.ip())
+        .get_all("x-forwarded-for")
+        .iter()
+        .flat_map(|line| line.as_bytes().split(|&b| b == b','))
+        .map(|entry| entry.trim_ascii())
+}
+
+/// Client IP behind `trusted` reverse proxies (F3). The header lists hops in
+/// order, each proxy appending the address it saw; with `trusted` trusted
+/// proxies, the entry `trusted` positions from the END was appended by the
+/// outermost trusted proxy and names the hop it received the request from —
+/// a client cannot move itself anywhere but the FRONT of the list.
+/// `trusted == 0` ignores the header entirely (direct deployment).
+fn attribute(headers: &HeaderMap, trusted: usize) -> Result<IpAddr, Attribution> {
+    if trusted == 0 {
+        return Err(Attribution::Ignored);
+    }
+    // All header lines form ONE list (RFC 9110 §5.3: a repeated field equals
+    // a comma-joined one). A proxy that appends a second line instead of
+    // extending the first must still be the last hop — reading a single
+    // line would let the client pick its own bucket. Bytes, not `to_str()`:
+    // a non-UTF-8 entry spoils only itself, never the honest tail.
+    let Some(entry) = xff_entries(headers)
+        .count()
+        .checked_sub(trusted)
+        .and_then(|i| xff_entries(headers).nth(i))
+    else {
+        return Err(Attribution::Fallback("fewer entries than trusted hops"));
+    };
+    match std::str::from_utf8(entry)
+        .ok()
+        .and_then(|entry| entry.parse().ok())
+    {
+        Some(ip) => Ok(ip),
+        None => Err(Attribution::Fallback(
+            "the trusted entry is not an IP address",
+        )),
+    }
+}
+
+/// At-most-once-per-interval gate for a log line; `0` = not logged yet.
+struct LogGate(AtomicU64);
+
+impl LogGate {
+    const fn new() -> Self {
+        LogGate(AtomicU64::new(0))
+    }
+
+    /// `true` when the caller should log now: the first time, then at most
+    /// once per `every_ms`. A flood of forged headers must not become a
+    /// flood of log lines.
+    fn due(&self, now_ms: u64, every_ms: u64) -> bool {
+        let last = self.0.load(Ordering::Relaxed);
+        if last != 0 && now_ms.saturating_sub(last) < every_ms {
+            return false;
+        }
+        self.0
+            .compare_exchange(last, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    }
+}
+
+static XFF_FALLBACK_LOG: LogGate = LogGate::new();
+const XFF_FALLBACK_EVERY_MS: u64 = 60_000;
+
+fn unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+/// Client bucket behind `trusted` reverse proxies: the trusted
+/// `X-Forwarded-For` entry, else the socket address — normalised by
+/// `bucket_ip`. Falling back despite a configured proxy (which lumps every
+/// client into the proxy's bucket) is logged, rate limited.
+fn client_ip(headers: &HeaderMap, sock: SocketAddr, trusted: usize) -> IpAddr {
+    match attribute(headers, trusted) {
+        Ok(ip) => bucket_ip(ip),
+        Err(Attribution::Ignored) => bucket_ip(sock.ip()),
+        Err(Attribution::Fallback(why)) => {
+            if XFF_FALLBACK_LOG.due(unix_ms(), XFF_FALLBACK_EVERY_MS) {
+                eprintln!(
+                    "x-forwarded-for: {why}; using the socket address — check the proxy \
+                     configuration and FJ_TRUSTED_PROXIES ({trusted})"
+                );
+            }
+            bucket_ip(sock.ip())
+        }
+    }
+}
+
+/// The per-IP caps key on this, not the literal address: an IPv4-mapped IPv6
+/// address (`::ffff:1.2.3.4`, what a dual-stack listener or a proxy reports
+/// for an IPv4 client) IS the IPv4 address, and an IPv6 client is its /64 —
+/// one subscriber normally holds a whole /64, so per-address buckets would
+/// hand it 2^64 of them.
+fn bucket_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => ip,
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => {
+                let s = v6.segments();
+                IpAddr::V6(Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+            }
+        },
+    }
+}
+
+/// F3: `FJ_TRUSTED_PROXIES` — unset means 0: direct exposure, the header is
+/// ignored and a forged `X-Forwarded-For` buys nothing. Anything but a plain
+/// non-negative integer aborts startup: guessing a trust depth for a typo
+/// would either ignore the proxy (everyone shares one bucket) or trust
+/// client-supplied header entries (a fresh bucket per forged request).
+fn parse_trusted_proxies(raw: Result<String, VarError>) -> Result<usize, String> {
+    match raw {
+        Err(VarError::NotPresent) => Ok(0),
+        Err(e) => Err(format!("FJ_TRUSTED_PROXIES: {e}")),
+        Ok(v) => v.parse::<usize>().map_err(|e| {
+            format!(
+                "FJ_TRUSTED_PROXIES={v:?}: {e} (expected a non-negative integer: \
+                 0 = direct exposure, X-Forwarded-For ignored; N = N trusted proxy hops)"
+            )
+        }),
+    }
 }
 
 async fn ws_handler(
@@ -207,18 +363,9 @@ async fn ws_handler(
     headers: HeaderMap,
 ) -> axum::response::Response {
     let ip = client_ip(&headers, sock, state.trusted_proxies);
-    {
-        let mut reg = state.registry.lock().unwrap();
-        let per_ip = *reg.peers_by_ip.entry(ip).or_insert(0);
-        if per_ip >= MAX_PEERS_PER_IP || reg.total_peers >= MAX_TOTAL_PEERS {
-            eprintln!(
-                "refusing socket from {ip}: per-ip {per_ip}, total {}",
-                reg.total_peers
-            );
-            return StatusCode::TOO_MANY_REQUESTS.into_response();
-        }
-        *reg.peers_by_ip.get_mut(&ip).unwrap() += 1;
-        reg.total_peers += 1;
+    let admitted = state.registry.lock().unwrap().admit(ip);
+    if !admitted {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
     }
     let failed_state = state.clone();
     ws
@@ -228,14 +375,7 @@ async fn ws_handler(
         .max_frame_size(MAX_MSG + 1024)
         .on_failed_upgrade(move |_| {
             // upgrade never ran peer_socket: give the slot back
-            let mut reg = failed_state.registry.lock().unwrap();
-            reg.total_peers = reg.total_peers.saturating_sub(1);
-            if let Some(n) = reg.peers_by_ip.get_mut(&ip) {
-                *n = n.saturating_sub(1);
-                if *n == 0 {
-                    reg.peers_by_ip.remove(&ip);
-                }
-            }
+            failed_state.registry.lock().unwrap().release(ip);
         })
         .on_upgrade(move |socket| peer_socket(socket, state, ip))
 }
@@ -457,13 +597,7 @@ async fn peer_socket(socket: WebSocket, state: AppState, ip: IpAddr) {
     // per-ip/total connection slot back
     let (room, slot) = my.lock().unwrap().take().unwrap_or_default();
     let mut reg = state.registry.lock().unwrap();
-    reg.total_peers = reg.total_peers.saturating_sub(1);
-    if let Some(n) = reg.peers_by_ip.get_mut(&ip) {
-        *n = n.saturating_sub(1);
-        if *n == 0 {
-            reg.peers_by_ip.remove(&ip);
-        }
-    }
+    reg.release(ip);
     // F10: forget the join-rate window once it has gone stale
     if matches!(reg.joins_by_ip.get(&ip), Some((t, _)) if t.elapsed() > JOIN_WINDOW) {
         reg.joins_by_ip.remove(&ip);
@@ -486,12 +620,11 @@ async fn main() {
         .nth(1)
         .and_then(|a| a.parse().ok())
         .unwrap_or(8088);
-    // F3: 1 = deployed behind exactly one trusted reverse proxy (the
-    // documented setup); 0 = direct exposure, ignore X-Forwarded-For.
-    let trusted_proxies = std::env::var("FJ_TRUSTED_PROXIES")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(1);
+    let trusted_proxies = parse_trusted_proxies(std::env::var("FJ_TRUSTED_PROXIES"))
+        .unwrap_or_else(|msg| {
+            eprintln!("fj-relay: refusing to start: {msg}");
+            std::process::exit(2);
+        });
     let state = AppState {
         trusted_proxies,
         ..Default::default()
@@ -505,7 +638,12 @@ async fn main() {
         .await
         .expect("bind");
     eprintln!(
-        "fj-relay listening on 0.0.0.0:{port} (ws://host:{port}/ws, caps: {MAX_PEERS_PER_IP}/ip, {MAX_TOTAL_PEERS} total, trusted_proxies={trusted_proxies})"
+        "fj-relay listening on 0.0.0.0:{port} (ws://host:{port}/ws, caps: {MAX_PEERS_PER_IP}/ip, {MAX_TOTAL_PEERS} total, FJ_TRUSTED_PROXIES={trusted_proxies}{})",
+        if trusted_proxies == 0 {
+            " (X-Forwarded-For ignored)"
+        } else {
+            ""
+        }
     );
     axum::serve(
         listener,
@@ -518,6 +656,23 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Several `x-forwarded-for` header lines (what a proxy produces when it
+    /// appends its own line instead of extending the client's).
+    fn headers_multi(lines: &[&str]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for line in lines {
+            h.append(
+                "x-forwarded-for",
+                axum::http::HeaderValue::from_str(line).unwrap(),
+            );
+        }
+        h
+    }
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
 
     fn headers(v: Option<&str>) -> HeaderMap {
         let mut h = HeaderMap::new();
@@ -573,6 +728,161 @@ mod tests {
         let me: IpAddr = "9.9.9.9".parse().unwrap();
         assert_eq!(client_ip(&headers(None), sock(), 1), me);
         assert_eq!(client_ip(&headers(Some("not-an-ip, ")), sock(), 1), me);
+    }
+
+    #[test]
+    fn trusted_proxies_default_is_zero_and_ignores_xff() {
+        let default = parse_trusted_proxies(Err(VarError::NotPresent)).unwrap();
+        assert_eq!(default, 0);
+        // unset variable + forged header = the socket address
+        assert_eq!(
+            client_ip(&headers(Some("1.1.1.1")), sock(), default),
+            ip("9.9.9.9")
+        );
+    }
+
+    #[test]
+    fn trusted_proxies_invalid_values_are_errors() {
+        for bad in [
+            "",
+            " ",
+            "-1",
+            "1.0",
+            "abc",
+            "0x1",
+            " 1",
+            "1 ",
+            "+",
+            "99999999999999999999",
+        ] {
+            let err = parse_trusted_proxies(Ok(bad.to_string())).expect_err("must be rejected");
+            assert!(
+                err.contains("FJ_TRUSTED_PROXIES") && err.contains(bad),
+                "{bad:?}: {err}"
+            );
+        }
+        assert_eq!(parse_trusted_proxies(Ok("0".into())), Ok(0));
+        assert_eq!(parse_trusted_proxies(Ok("2".into())), Ok(2));
+        let err = parse_trusted_proxies(Err(VarError::NotUnicode("x".into()))).unwrap_err();
+        assert!(err.contains("FJ_TRUSTED_PROXIES"), "{err}");
+    }
+
+    #[test]
+    fn client_ip_joins_all_header_lines() {
+        // the client sent line 1 itself; the proxy APPENDED line 2 with the
+        // address it saw. Only the joined list has the honest hop at the end.
+        let h = headers_multi(&["1.1.1.1", "2.2.2.2"]);
+        assert_eq!(client_ip(&h, sock(), 1), ip("2.2.2.2"));
+        assert_eq!(client_ip(&h, sock(), 2), ip("1.1.1.1"));
+        // entries and lines mix freely
+        let h = headers_multi(&["1.1.1.1, 2.2.2.2", "3.3.3.3"]);
+        assert_eq!(client_ip(&h, sock(), 1), ip("3.3.3.3"));
+        assert_eq!(client_ip(&h, sock(), 2), ip("2.2.2.2"));
+        assert_eq!(client_ip(&h, sock(), 3), ip("1.1.1.1"));
+        // fewer entries than trusted hops: socket address
+        assert_eq!(client_ip(&h, sock(), 4), ip("9.9.9.9"));
+    }
+
+    #[test]
+    fn attribute_ignores_the_header_only_when_untrusted() {
+        assert!(matches!(
+            attribute(&headers(Some("1.1.1.1")), 0),
+            Err(Attribution::Ignored)
+        ));
+        assert!(matches!(
+            attribute(&headers(None), 1),
+            Err(Attribution::Fallback(_))
+        ));
+        assert!(matches!(
+            attribute(&headers(Some("3.3.3.3")), 2),
+            Err(Attribution::Fallback(_))
+        ));
+        assert!(matches!(
+            attribute(&headers(Some("not-an-ip, ")), 1),
+            Err(Attribution::Fallback(_))
+        ));
+        assert_eq!(attribute(&headers(Some("3.3.3.3")), 1), Ok(ip("3.3.3.3")));
+        // a non-UTF-8 entry spoils only itself; the honest tail still parses
+        let mut h = HeaderMap::new();
+        h.append(
+            "x-forwarded-for",
+            axum::http::HeaderValue::from_bytes(b"\xff\xfe").unwrap(),
+        );
+        h.append(
+            "x-forwarded-for",
+            axum::http::HeaderValue::from_static("3.3.3.3"),
+        );
+        assert_eq!(attribute(&h, 1), Ok(ip("3.3.3.3")));
+        assert_eq!(
+            attribute(&h, 2),
+            Err(Attribution::Fallback(
+                "the trusted entry is not an IP address"
+            ))
+        );
+    }
+
+    #[test]
+    fn fallback_log_is_rate_limited() {
+        let gate = LogGate::new();
+        assert!(gate.due(1_000, 60_000), "first fallback is logged");
+        assert!(!gate.due(30_000, 60_000), "inside the window: silent");
+        assert!(!gate.due(60_999, 60_000));
+        assert!(gate.due(61_000, 60_000), "window elapsed: logged again");
+        assert!(!gate.due(61_001, 60_000));
+    }
+
+    #[test]
+    fn bucket_ip_collapses_mapped_v4_and_groups_v6_by_64() {
+        assert_eq!(bucket_ip(ip("::ffff:1.2.3.4")), ip("1.2.3.4"));
+        assert_eq!(bucket_ip(ip("1.2.3.4")), ip("1.2.3.4"));
+        assert_eq!(bucket_ip(ip("2001:db8:1:2:3:4:5:6")), ip("2001:db8:1:2::"));
+        assert_ne!(
+            bucket_ip(ip("2001:db8:1:2::")),
+            bucket_ip(ip("2001:db8:1:3::"))
+        );
+        // deprecated IPv4-compatible ::a.b.c.d is not an IPv4 client
+        assert_eq!(bucket_ip(ip("::1.2.3.4")), ip("::"));
+        // a proxy reporting the mapped form of a client, or a second
+        // address of the same /64, lands in the client's bucket
+        let v4 = client_ip(&headers(Some("5.6.7.8")), sock(), 1);
+        assert_eq!(client_ip(&headers(Some("::ffff:5.6.7.8")), sock(), 1), v4);
+        assert_eq!(
+            client_ip(&headers(Some("2001:db8::2")), sock(), 1),
+            ip("2001:db8::")
+        );
+        assert_eq!(
+            client_ip(&headers(Some("2001:db8::1")), sock(), 1),
+            ip("2001:db8::")
+        );
+    }
+
+    #[test]
+    fn registry_admit_records_only_admitted_sockets() {
+        let mut reg = Registry::default();
+        let a = ip("10.0.0.1");
+        for _ in 0..MAX_PEERS_PER_IP {
+            assert!(reg.admit(a));
+        }
+        assert!(!reg.admit(a), "ninth socket from one bucket is refused");
+        assert_eq!(reg.peers_by_ip.get(&a), Some(&MAX_PEERS_PER_IP));
+        // refused by the total cap: no entry is left behind (the leak)
+        let stranger = ip("10.0.0.2");
+        reg.total_peers = MAX_TOTAL_PEERS;
+        assert!(!reg.admit(stranger));
+        assert!(!reg.peers_by_ip.contains_key(&stranger));
+        assert_eq!(reg.peers_by_ip.len(), 1);
+        assert_eq!(reg.total_peers, MAX_TOTAL_PEERS);
+        // release is exact and never underflows
+        reg.total_peers = MAX_PEERS_PER_IP;
+        for _ in 0..MAX_PEERS_PER_IP {
+            reg.release(a);
+        }
+        assert!(reg.peers_by_ip.is_empty());
+        assert_eq!(reg.total_peers, 0);
+        reg.release(a);
+        reg.release(stranger);
+        assert_eq!(reg.total_peers, 0);
+        assert!(reg.peers_by_ip.is_empty());
     }
 
     fn peer_with_cap(cap_msgs: usize, queued_bytes: usize) -> (Peer, mpsc::Receiver<String>) {

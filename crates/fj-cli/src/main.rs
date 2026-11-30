@@ -76,6 +76,12 @@ enum Cmd {
         /// same relay and only exchange the passphrase out-of-band
         #[arg(long)]
         relay: Option<String>,
+
+        /// Advertise the live-share capabilities (APPEND/REMOVE/BYE). Off by
+        /// default: the receiver then refuses any file added after its list
+        /// was accepted
+        #[arg(long)]
+        live: bool,
     },
     /// Receive files (you are the answer side)
     Receive {
@@ -91,13 +97,18 @@ enum Cmd {
         #[arg(long)]
         turn: Option<String>,
 
-        /// Overwrite existing files without asking
+        /// Accept the file list without asking (overwrites existing files)
         #[arg(long)]
         yes: bool,
 
         /// Signaling relay URL (Wormhole-style pairing)
         #[arg(long)]
         relay: Option<String>,
+
+        /// Advertise the live-share capabilities (APPEND/REMOVE/BYE). Off by
+        /// default: files appended after the manifest are refused
+        #[arg(long)]
+        live: bool,
     },
     /// Resume an interrupted transfer (same passphrase as the original)
     Resume {
@@ -116,9 +127,14 @@ enum Cmd {
         #[arg(long)]
         turn: Option<String>,
 
-        /// Overwrite without asking (receive side)
+        /// Accept the file list without asking (receive side)
         #[arg(long)]
         yes: bool,
+
+        /// Advertise the live-share capabilities (APPEND/REMOVE/BYE). Off by
+        /// default: a resumed live share must opt in again
+        #[arg(long)]
+        live: bool,
 
         /// Send side: resume as sender
         #[arg(long)]
@@ -190,6 +206,7 @@ async fn run(cli: Cli, out: Out, store: store::Store) -> i32 {
             channels,
             receivers,
             relay,
+            live,
         } => {
             if paths.is_empty() {
                 eprintln!("no paths given");
@@ -217,6 +234,7 @@ async fn run(cli: Cli, out: Out, store: store::Store) -> i32 {
                 ice: ice_from(&stun, &turn),
                 channels: channels as usize,
                 yes: true,
+                live,
                 passphrase_prompt: None,
                 relay_url: relay.clone(),
                 sources: std::cell::RefCell::new(vec![]),
@@ -245,6 +263,7 @@ async fn run(cli: Cli, out: Out, store: store::Store) -> i32 {
             turn,
             yes,
             relay,
+            live,
         } => {
             let engine = Engine {
                 out,
@@ -252,6 +271,7 @@ async fn run(cli: Cli, out: Out, store: store::Store) -> i32 {
                 ice: ice_from(&stun, &turn),
                 channels: 1,
                 yes,
+                live,
                 passphrase_prompt: None,
                 relay_url: relay.clone(),
                 sources: std::cell::RefCell::new(vec![]),
@@ -270,6 +290,7 @@ async fn run(cli: Cli, out: Out, store: store::Store) -> i32 {
             stun,
             turn,
             yes,
+            live,
             send,
             relay,
         } => {
@@ -287,6 +308,7 @@ async fn run(cli: Cli, out: Out, store: store::Store) -> i32 {
                     ice: ice_from(&stun, &turn),
                     channels: 1,
                     yes: true,
+                    live,
                     passphrase_prompt: Some(passphrase),
                     relay_url: relay.clone(),
                     sources: std::cell::RefCell::new(vec![]),
@@ -316,6 +338,7 @@ async fn run(cli: Cli, out: Out, store: store::Store) -> i32 {
                     ice: ice_from(&stun, &turn),
                     channels: 1,
                     yes,
+                    live,
                     passphrase_prompt: None,
                     relay_url: relay.clone(),
                     sources: std::cell::RefCell::new(vec![]),

@@ -81,6 +81,21 @@ export function renderFiles(items: FileItemView[]): void {
   }
 }
 
+/** One download link in the dedicated #downloads list: renderFiles() clears
+ *  #files on every progress tick and must never take the links with it. */
+export function addDownload(name: string, url: string): void {
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = name;
+  a.textContent = `download ${name}`;
+  a.rel = 'noopener';
+  qs<HTMLElement>('#downloads').append(a);
+}
+
+export function clearDownloads(): void {
+  qs<HTMLElement>('#downloads').replaceChildren();
+}
+
 export function appendText(text: string): void {
   const el = qs<HTMLElement>('#text-log');
   el.textContent += text + '\n';

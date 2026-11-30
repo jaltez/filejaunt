@@ -44,6 +44,14 @@ pub enum FrameType {
     /// Live-share extension (M4): the file was removed on the sender.
     /// Only between peers that advertised CAPS_SYNC.
     Remove = 0x0F,
+    /// R2: opens a multi-part MANIFEST. Payload: `total_len u32 LE ||
+    /// parts u16 LE` (exactly 6 bytes). Only sent when the serialized
+    /// manifest exceeds `MANIFEST_INLINE_MAX`.
+    ManifestBegin = 0x10,
+    /// R2: one slice of the serialized MANIFEST. Payload: `seq u16 LE ||
+    /// data` (raw JSON bytes, at most `MANIFEST_INLINE_MAX`); parts are
+    /// numbered from 0 and delivered in order.
+    ManifestPart = 0x11,
 }
 
 impl FrameType {
@@ -64,6 +72,8 @@ impl FrameType {
             0x0D => Bye,
             0x0E => Append,
             0x0F => Remove,
+            0x10 => ManifestBegin,
+            0x11 => ManifestPart,
             _ => return None,
         })
     }
@@ -134,6 +144,17 @@ pub enum Frame {
     Remove {
         file: u16,
     },
+    /// R2: start reassembling a serialized MANIFEST of `total_len` bytes
+    /// carried by `parts` MANIFEST_PART frames. Responder only.
+    ManifestBegin {
+        total_len: u32,
+        parts: u16,
+    },
+    /// R2: MANIFEST_PART number `seq` (0-based, in order).
+    ManifestPart {
+        seq: u16,
+        data: Vec<u8>,
+    },
 }
 
 impl Frame {
@@ -154,6 +175,8 @@ impl Frame {
             Frame::Bye => Bye,
             Frame::Append(_) => Append,
             Frame::Remove { .. } => Remove,
+            Frame::ManifestBegin { .. } => ManifestBegin,
+            Frame::ManifestPart { .. } => ManifestPart,
         }
     }
 
@@ -258,6 +281,14 @@ impl Frame {
             Frame::Append(entries) => {
                 let j = serde_json::json!({"files": entries});
                 out.extend_from_slice(j.to_string().as_bytes());
+            }
+            Frame::ManifestBegin { total_len, parts } => {
+                out.extend_from_slice(&total_len.to_le_bytes());
+                out.extend_from_slice(&parts.to_le_bytes());
+            }
+            Frame::ManifestPart { seq, data } => {
+                out.extend_from_slice(&seq.to_le_bytes());
+                out.extend_from_slice(data);
             }
         }
     }
@@ -442,6 +473,29 @@ impl Frame {
             Remove => Ok(Frame::Remove {
                 file: file_json(payload)?,
             }),
+            ManifestBegin => {
+                if payload.len() != 6 {
+                    return err(
+                        ErrorCode::ProtoMalformed,
+                        "MANIFEST_BEGIN payload must be 6 bytes",
+                    );
+                }
+                Ok(Frame::ManifestBegin {
+                    total_len: u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]),
+                    parts: u16::from_le_bytes([payload[4], payload[5]]),
+                })
+            }
+            // `seq u16 LE || data`: an empty `data` decodes (the session's
+            // assembler rejects it), so encode/decode stay symmetric.
+            ManifestPart => {
+                if payload.len() < 2 {
+                    return err(ErrorCode::ProtoMalformed, "MANIFEST_PART payload too short");
+                }
+                Ok(Frame::ManifestPart {
+                    seq: u16::from_le_bytes([payload[0], payload[1]]),
+                    data: payload[2..].to_vec(),
+                })
+            }
         }
     }
 }

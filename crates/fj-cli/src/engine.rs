@@ -1,13 +1,21 @@
 //! Transfer engines: sender (offer side) and receiver (answer side), driven
 //! by `fj-protocol::Session` + `fj-webrtc::PeerHandle`.
 //!
-//! Frame flow: `PeerHandle` callbacks (sync, runtime threads) push decrypted
-//! wire bytes into a std mpsc channel; the async engine drains it and feeds
-//! `session.on_frame`. Outbound `Action::Send` bytes from channel-open go to
-//! ALL data channels (HELO/MANIFEST are idempotent on the peer); chunk data
-//! rides channel `index % channels`.
+//! Frame flow: `PeerHandle` callbacks (awaited in webrtc-rs's per-channel
+//! read loops) push decrypted wire bytes into a bounded tokio mpsc channel,
+//! so a peer that outruns the consumer is back-pressured instead of
+//! buffered; the async engine drains the channel and feeds
+//! `session.on_frame`. Outbound `Action::Send` bytes from channel-open go
+//! to ALL data channels (HELO/MANIFEST are idempotent on the peer); chunk
+//! data rides channel `index % channels`.
+//!
+//! Receiver safety net: nothing is written before the user (or `--yes`)
+//! consents to the listing of what the manifest would write; chunks land in
+//! `<name>.fjpart` and are renamed to the final name only once the hash
+//! verified; every path component is opened relative to its parent with
+//! `O_NOFOLLOW`, so no symlink is ever followed.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
@@ -15,7 +23,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc as std_mpsc};
 use std::time::Duration;
 
-use fj_protocol::manifest::FileSpec;
+use fj_protocol::manifest::{FileEntry, FileSpec};
 use fj_protocol::pake::AttemptLimiter;
 use fj_protocol::session::{Action, Session, SessionOpts};
 use fj_protocol::{ErrorCode, FILE_ALL};
@@ -30,6 +38,32 @@ pub const PUBLIC_STUN: &[&str] = &[
     "stun:stun.l.google.com:19302",
     "stun:stun1.l.google.com:19302",
 ];
+
+/// Inbound frames held per peer connection before the webrtc read loops
+/// wait (true backpressure towards the sender).
+const FRAME_QUEUE: usize = 128;
+/// Frames handled per receiver loop round, so liveness checks stay live.
+const FRAME_BATCH: usize = 256;
+/// Slices of a completed file handed from the reader thread to the re-hash.
+const HASH_SLICE: usize = 1024 * 1024;
+/// Receiver: no frame at all for this long (not paused, nothing hashing).
+const RECEIVER_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+/// Sender: chunks waiting but none move for this long.
+const SENDER_STALL_TIMEOUT: Duration = Duration::from_secs(15);
+/// Sender: nothing left to push and no frame for this long (a receiver
+/// re-hashing a huge file stays silent, legitimately, for a long time).
+const SENDER_WAIT_TIMEOUT: Duration = Duration::from_secs(60 * 30);
+/// Sender: "still waiting" log cadence while waiting for the peer.
+const SENDER_WAIT_LOG_EVERY: Duration = Duration::from_secs(30);
+/// A closed connection gets this long to deliver the frames still in its
+/// read loop (the last RECEIPT/DONE) before the loop gives up.
+const DEAD_GRACE: Duration = Duration::from_secs(2);
+/// File names listed before "… and K more".
+const LISTING_MAX_NAMES: usize = 20;
+/// Signaling events queued from the relay before new ones are dropped.
+const RELAY_QUEUE: usize = 8;
+/// Suffix of the in-progress file next to its final name.
+const PART_SUFFIX: &str = ".fjpart";
 
 pub fn parse_stun(spec: &str) -> Vec<String> {
     match spec.trim() {
@@ -71,6 +105,11 @@ pub struct Engine {
     pub ice: IceConfig,
     pub channels: usize,
     pub yes: bool,
+    /// Advertise the live-share capabilities (APPEND/REMOVE/BYE). Off by
+    /// default: the HELO then carries caps 0 and the core fails closed on
+    /// any live-share frame, so a sender cannot add entries after the
+    /// user consented to the manifest.
+    pub live: bool,
     /// resume: passphrase known up-front (prompt suppressed)
     pub passphrase_prompt: Option<String>,
     /// relay URL for pairing-blob transport (None = manual paste mode)
@@ -131,6 +170,17 @@ impl Engine {
         })
         .to_string()
     }
+
+    /// Capability bits for a fresh session: 0 unless `--live`.
+    fn local_caps(&self, session: &mut Session) -> Result<(), ErrorCode> {
+        if !self.live {
+            session.set_local_caps(0).map_err(|e| {
+                eprintln!("session capabilities: {}", e.msg());
+                ErrorCode::ProtoMalformed
+            })?;
+        }
+        Ok(())
+    }
 }
 
 /// Read a trimmed line from stdin; hidden prompt when interactive.
@@ -148,21 +198,20 @@ pub fn read_line_prompt(prompt: &str) -> String {
 }
 
 fn stdin_is_tty() -> bool {
-    std::fs::read_link("/proc/self/fd/0")
-        .map(|p| {
-            let s = p.to_string_lossy().to_string();
-            s.starts_with("/dev/pts/") || s == "/dev/tty" || s.starts_with("/dev/tty")
-        })
-        .unwrap_or(false)
+    // SAFETY: isatty only inspects the descriptor
+    unsafe { libc::isatty(libc::STDIN_FILENO) == 1 }
 }
 
 fn sha256_file(path: &Path) -> std::io::Result<String> {
+    sha256_reader(&mut std::fs::File::open(path)?)
+}
+
+fn sha256_reader(r: &mut impl Read) -> std::io::Result<String> {
     use sha2::Digest;
-    let mut f = std::fs::File::open(path)?;
     let mut h = sha2::Sha256::new();
     let mut buf = vec![0u8; 256 * 1024];
     loop {
-        let n = f.read(&mut buf)?;
+        let n = r.read(&mut buf)?;
         if n == 0 {
             break;
         }
@@ -213,21 +262,25 @@ fn collect_files(paths: &[PathBuf]) -> std::io::Result<Vec<(PathBuf, String, Str
     Ok(out)
 }
 
-/// Register frame callbacks for all channels; returns the merged receiver.
-async fn wire_frames(peer: &Arc<PeerHandle>, channels: usize) -> std_mpsc::Receiver<Vec<u8>> {
-    let (tx, rx) = std_mpsc::channel::<Vec<u8>>();
+/// Register frame callbacks for all channels; returns the bounded receiver
+/// (`FRAME_QUEUE` frames in flight: beyond that the webrtc read loop waits).
+async fn wire_frames(peer: &Arc<PeerHandle>, channels: usize) -> tokio_mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = tokio_mpsc::channel::<Vec<u8>>(FRAME_QUEUE);
     for ch in 0..channels.max(1) {
         let tx = tx.clone();
         peer.on_frame(ch, move |bytes| {
-            if std::env::var("FJ_DEBUG").is_ok() && bytes.len() > 12 {
-                eprintln!(
-                    "[fj-debug pid={}] ch{ch} delivered type=0x{:02x} seq={}",
-                    std::process::id(),
-                    bytes[1],
-                    u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]])
-                );
+            let tx = tx.clone();
+            async move {
+                if std::env::var("FJ_DEBUG").is_ok() && bytes.len() > 12 {
+                    eprintln!(
+                        "[fj-debug pid={}] ch{ch} delivered type=0x{:02x} seq={}",
+                        std::process::id(),
+                        bytes[1],
+                        u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]])
+                    );
+                }
+                let _ = tx.send(bytes).await;
             }
-            let _ = tx.send(bytes);
         })
         .await;
     }
@@ -317,11 +370,6 @@ impl Engine {
             });
         }
         let total: u64 = locals.iter().map(|l| l.spec.size).sum();
-        let mut names: Vec<(String, u64)> = locals
-            .iter()
-            .map(|l| (l.spec.name.clone(), l.spec.size))
-            .collect();
-        let _ = &mut names;
 
         let n = receivers.max(1);
         let mut ctxs: Vec<SendCtx> = Vec::with_capacity(n);
@@ -458,6 +506,8 @@ impl Engine {
                 (s, pass.to_string(), blob1)
             }
         };
+        // before the channel opens: caps in the HELO
+        self.local_caps(&mut session)?;
         let sid = session.sid_hex();
         // Relay mode: one-line pairing code (Wormhole style) — the room id
         // travels in the code, so the receiver types a single string.
@@ -559,6 +609,11 @@ impl Engine {
                 ErrorCode::SecPakeFailed
             })?;
         }
+        // every pairing blob went through: the relay queue is closed to
+        // whatever the relay sends afterwards
+        if let Some(rc) = &relay {
+            rc.pairing_complete();
+        }
         // apply the answer to the peer connection (connectivity starts here)
         peer.set_answer(session.answer_sdp())
             .await
@@ -571,6 +626,8 @@ impl Engine {
             sid,
             frames,
             channels,
+            done_reported: HashSet::new(),
+            receipt_reported: HashSet::new(),
         })
     }
 
@@ -621,7 +678,8 @@ impl Engine {
     }
 
     /// Route one action produced on the sender side. `Ok(true)` = session
-    /// finished cleanly.
+    /// finished cleanly. Receipt/FileDone may be re-emitted after a resume
+    /// (DONE re-sent on BITMAP); each file is reported once.
     async fn route_sender(&self, ctx: &mut SendCtx, a: Action) -> Result<bool, ErrorCode> {
         match a {
             Action::Send(bytes) => {
@@ -668,6 +726,9 @@ impl Engine {
                 verified,
             } => {
                 self.out.progress_end();
+                if !ctx.done_reported.insert(file) {
+                    return Ok(false);
+                }
                 match self.out.mode {
                     Mode::Json => self.out.json(serde_json::json!({
                         "type": "fileDone", "file": file, "sha256": hex::encode(sha256),
@@ -681,7 +742,10 @@ impl Engine {
                 Ok(false)
             }
             Action::Receipt(r) => {
-                self.save_receipt(&r);
+                if !ctx.receipt_reported.insert(r.file) {
+                    return Ok(false);
+                }
+                self.save_receipt(&r, None);
                 Ok(false)
             }
             Action::SessionDone => Ok(true),
@@ -690,20 +754,33 @@ impl Engine {
         }
     }
 
-    fn save_receipt(&self, r: &fj_protocol::Receipt) {
-        let path = self.store.save_receipt(r).ok();
+    /// Persist a receipt (`receipts/<sid>-<file>.json`, overwritten when the
+    /// core hands the same receipt out again) and report it.
+    fn save_receipt(&self, r: &fj_protocol::Receipt, path: Option<&Path>) {
+        let saved = self.store.save_receipt(r).ok();
         match self.out.mode {
-            Mode::Json => self.out.json(serde_json::json!({
-                "type": "receipt", "receipt": r,
-                "saved": path.map(|p| p.to_string_lossy().to_string()),
-            })),
+            Mode::Json => {
+                let mut ev = serde_json::json!({
+                    "type": "receipt", "receipt": r,
+                    "saved": saved.as_ref().map(|p| p.to_string_lossy().to_string()),
+                });
+                if let Some(p) = path {
+                    ev["path"] = serde_json::Value::String(p.display().to_string());
+                }
+                self.out.json(ev);
+            }
             Mode::Human => {
                 eprintln!(
                     "receipt saved: {}",
-                    path.map(|p| p.display().to_string())
+                    saved
+                        .as_ref()
+                        .map(|p| p.display().to_string())
                         .unwrap_or_else(|| "?".into())
                 );
                 eprintln!("verified: sha256 {}", r.sha256);
+                if let Some(p) = path {
+                    eprintln!("saved: {}", p.display());
+                }
             }
         }
     }
@@ -719,11 +796,17 @@ impl Engine {
         let mut ctx_done = vec![false; ctxs.len()];
         let mut was_paused = false;
         let mut last_activity = std::time::Instant::now();
+        let mut last_wait_log = std::time::Instant::now();
+        let mut dead_since: Vec<Option<std::time::Instant>> = vec![None; ctxs.len()];
         loop {
-            // 1) drain inbound frames
+            // 1) drain inbound frames: every frame is proof of life, not
+            // only chunk pushes (a receiver re-hashing a big file sends
+            // nothing for a while but is still there)
+            let mut inbound = false;
             for ci in 0..ctxs.len() {
                 let ctx = &mut ctxs[ci];
                 while let Ok(frame) = ctx.frames.try_recv() {
+                    inbound = true;
                     let actions = ctx.session.on_frame(&frame).map_err(|e| e.code())?;
                     for a in actions {
                         match a {
@@ -746,6 +829,10 @@ impl Engine {
             }
             if ctx_done.iter().all(|d| *d) {
                 return Ok(false);
+            }
+            if inbound {
+                last_activity = std::time::Instant::now();
+                last_wait_log = last_activity;
             }
             if cancel_flag.load(Ordering::SeqCst) {
                 // SIGINT/SIGTERM: clean cancel, exit 0 (single terminal event)
@@ -850,15 +937,64 @@ impl Engine {
             }
             if pushed > 0 {
                 last_activity = std::time::Instant::now();
-            }
-            if pushed == 0 {
-                tokio::time::sleep(Duration::from_millis(15)).await;
-                // stall watchdog: a dead peer can leave SCTP silently
-                // buffering forever; fail after 15 s without progress
-                if last_activity.elapsed() > Duration::from_secs(15) {
-                    eprintln!("connection stalled (no progress for 15s)");
-                    return Err(ErrorCode::IceFailed);
+                last_wait_log = last_activity;
+            } else {
+                // 3) nothing moved: liveness + watchdog
+                let live: Vec<&SendCtx> = ctxs
+                    .iter()
+                    .filter(|c| !c.session.is_done() && !c.session.is_failed())
+                    .collect();
+                // a dead connection keeps being drained for DEAD_GRACE: its
+                // last frames (the receipt) may still be in the read loop
+                let now = std::time::Instant::now();
+                for (ci, c) in ctxs.iter().enumerate() {
+                    if c.session.is_done() || c.session.is_failed() || !c.peer.is_dead() {
+                        dead_since[ci] = None;
+                        continue;
+                    }
+                    match dead_since[ci] {
+                        None => dead_since[ci] = Some(now),
+                        Some(t) if now.duration_since(t) > DEAD_GRACE => {
+                            eprintln!("connection lost");
+                            return Err(ErrorCode::IceFailed);
+                        }
+                        Some(_) => {}
+                    }
                 }
+                let peer_paused =
+                    !live.is_empty() && live.iter().all(|c| everything_paused(&c.session));
+                let has_work = live.iter().any(|c| {
+                    c.session.manifest().is_some_and(|m| {
+                        m.files.iter().any(|f| {
+                            !c.session.is_paused(f.id) && c.session.next_send_chunk(f.id).is_some()
+                        })
+                    })
+                });
+                if !peer_paused {
+                    let idle = last_activity.elapsed();
+                    if has_work {
+                        // chunks waiting but none move: dead transport
+                        if idle > SENDER_STALL_TIMEOUT {
+                            eprintln!("connection stalled (no progress for 15s)");
+                            return Err(ErrorCode::IceFailed);
+                        }
+                    } else {
+                        // nothing left to push: only the peer's receipts,
+                        // HELO or BITMAP can end this
+                        if idle > SENDER_WAIT_TIMEOUT {
+                            eprintln!("peer stopped responding (30 min)");
+                            return Err(ErrorCode::IceFailed);
+                        }
+                        if last_wait_log.elapsed() >= SENDER_WAIT_LOG_EVERY {
+                            last_wait_log = std::time::Instant::now();
+                            self.out.stderr_line(&format!(
+                                "waiting for the peer ({} s)",
+                                idle.as_secs()
+                            ));
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
             }
             // allow tokio to breathe under heavy loops
             tokio::task::yield_now().await;
@@ -932,7 +1068,7 @@ impl Engine {
         let channels = env1.ch.clamp(1, fj_protocol::CHANNELS_MAX);
         let private3 = mode == fj_protocol::envelope::PairingMode::P3;
 
-        let session = match resume_sid {
+        let mut session = match resume_sid {
             None => {
                 if private3 {
                     // p3: blob-2 carries only the PAKE message; the offer
@@ -1002,6 +1138,14 @@ impl Engine {
                 }
             }
         };
+        // before the channel opens: caps in the HELO (every session, also
+        // after restore, whose snapshot does not carry them)
+        self.local_caps(&mut session)?;
+        // every pairing blob went through: the relay queue is closed to
+        // whatever the relay sends afterwards
+        if let Some(rc) = &relay {
+            rc.pairing_complete();
+        }
         // Relay mode MITM check: both screens must show the same checksum.
         self.show_checksum(&session, relay.is_some());
 
@@ -1011,8 +1155,15 @@ impl Engine {
             peer,
             sid: hex::encode(sid),
             files: HashMap::new(),
-            preflighted: false,
+            consented: false,
+            pending_consent: None,
+            resumed: resume_sid.is_some(),
             frames,
+            hash_queue: VecDeque::new(),
+            hashing: None,
+            finalizing: VecDeque::new(),
+            done_reported: HashSet::new(),
+            receipt_reported: HashSet::new(),
             relay,
         };
         rx.peer
@@ -1038,13 +1189,40 @@ impl Engine {
         let pause_flag = Arc::new(AtomicBool::new(false));
         crate::signals::install(pause_flag, cancel_flag.clone());
 
+        let mut last_frame = std::time::Instant::now();
+        let mut dead_since: Option<std::time::Instant> = None;
         loop {
-            // F4: once the manifest is known (initial frame or resume
-            // snapshot), settle overwrite consent for every target in one
-            // prompt before any chunk touches disk.
-            if !rx.preflighted && rx.session.manifest().is_some() {
-                rx.preflighted = true;
-                self.preflight_collisions(&rx.session, out_dir)?;
+            // F4: once the manifest is known (first MANIFEST frame or a
+            // restored snapshot), or after a live APPEND, settle consent for
+            // the whole list before any chunk touches disk
+            if rx.pending_consent.is_some() {
+                let entries = rx.pending_consent.clone().expect("checked above");
+                self.consent(&mut rx, out_dir, &entries, true).await?;
+                rx.pending_consent = None;
+                self.emit_files_added(&entries);
+                // the prompt may have taken long: the idle clock restarts
+                last_frame = std::time::Instant::now();
+                continue;
+            }
+            if !rx.consented && rx.session.manifest().is_some() {
+                let entries: Vec<FileEntry> = rx
+                    .session
+                    .manifest()
+                    .expect("checked above")
+                    .files
+                    .iter()
+                    .filter(|e| !rx.session.file_done(e.id))
+                    .cloned()
+                    .collect();
+                if !entries.is_empty() {
+                    self.consent(&mut rx, out_dir, &entries, false).await?;
+                }
+                rx.consented = true;
+                // files verified in an earlier run whose rename never
+                // landed are completed now (nothing new is written)
+                self.finalize_leftovers(&mut rx, out_dir).await?;
+                last_frame = std::time::Instant::now();
+                continue;
             }
             if cancel_flag.load(Ordering::SeqCst) {
                 for a in rx.session.cancel(FILE_ALL) {
@@ -1054,51 +1232,103 @@ impl Engine {
                 }
                 // let the CANCEL reach the peer before we exit
                 tokio::time::sleep(Duration::from_millis(300)).await;
+                self.remove_parts(&mut rx);
                 self.store.delete_session(&rx.sid);
                 self.out
                     .json(serde_json::json!({"type": "done", "ok": false, "cancelled": true}));
                 return Ok(Outcome::Done);
             }
-            match rx.frames.try_recv() {
-                Ok(frame) => {
-                    let actions = match rx.session.on_frame(&frame) {
-                        Ok(a) => a,
-                        Err(e) => return Err(self.fail_event(e.code(), e.msg())),
-                    };
-                    for a in actions {
-                        if self.route_receiver(&mut rx, out_dir, a).await? {
-                            self.store.delete_session(&rx.sid);
-                            self.out
-                                .json(serde_json::json!({"type": "done", "ok": true}));
-                            return Ok(Outcome::Done);
-                        }
-                    }
-                }
-                Err(std_mpsc::TryRecvError::Empty) => {
-                    if rx.session.is_failed() {
-                        return Err(ErrorCode::PeerCancel);
-                    }
-                    if rx.session.is_done() {
-                        self.store.delete_session(&rx.sid);
-                        self.out
-                            .json(serde_json::json!({"type": "done", "ok": true}));
+            let mut handled = 0usize;
+            while handled < FRAME_BATCH {
+                let frame = match rx.frames.try_recv() {
+                    Ok(frame) => frame,
+                    Err(_) => break,
+                };
+                handled += 1;
+                last_frame = std::time::Instant::now();
+                let actions = match rx.session.on_frame(&frame) {
+                    Ok(a) => a,
+                    Err(e) => return Err(self.fail_event(e.code(), e.msg())),
+                };
+                for a in actions {
+                    if self.route_receiver(&mut rx, out_dir, a).await? {
+                        self.finish(&mut rx);
                         return Ok(Outcome::Done);
                     }
-                    tokio::time::sleep(Duration::from_millis(5)).await;
                 }
-                Err(std_mpsc::TryRecvError::Disconnected) => {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                    if rx.session.is_done() {
-                        return Ok(Outcome::Done);
-                    }
-                    if rx.session.is_failed() {
-                        return Err(ErrorCode::PeerCancel);
-                    }
-                    eprintln!("connection closed before completion");
-                    return Err(ErrorCode::IceFailed);
+                // the list grew or arrived: nothing further is written or
+                // saved until the user answered
+                if rx.needs_consent() {
+                    break;
                 }
             }
+            if self.pump_jobs(&mut rx, out_dir).await? {
+                self.finish(&mut rx);
+                return Ok(Outcome::Done);
+            }
+            if rx.needs_consent() {
+                continue;
+            }
+            if rx.session.is_failed() {
+                return Err(ErrorCode::PeerCancel);
+            }
+            // the core reports Done as soon as the last hash verified: the
+            // session is complete only once every rename landed
+            if rx.session.is_done()
+                && rx.finalizing.is_empty()
+                && rx.hashing.is_none()
+                && rx.hash_queue.is_empty()
+            {
+                self.finish(&mut rx);
+                return Ok(Outcome::Done);
+            }
+            // liveness: a vanished peer must not hang the loop forever
+            if rx.peer.is_dead() {
+                // frames may still be in the read loop: drain a little longer
+                dead_since = match dead_since {
+                    None => Some(std::time::Instant::now()),
+                    Some(t) if t.elapsed() > DEAD_GRACE => {
+                        eprintln!("connection lost");
+                        return Err(self.keep_snapshot(&mut rx, ErrorCode::IceFailed));
+                    }
+                    some => some,
+                };
+            } else {
+                dead_since = None;
+            }
+            let busy =
+                rx.hashing.is_some() || !rx.finalizing.is_empty() || !rx.hash_queue.is_empty();
+            if busy {
+                last_frame = std::time::Instant::now();
+            }
+            if handled == 0
+                && !busy
+                && !everything_paused(&rx.session)
+                && last_frame.elapsed() > RECEIVER_IDLE_TIMEOUT
+            {
+                eprintln!("no data from the peer for 120 s");
+                return Err(self.keep_snapshot(&mut rx, ErrorCode::IceFailed));
+            }
+            if handled == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
         }
+    }
+
+    /// Clean completion: the snapshot has served its purpose.
+    fn finish(&self, rx: &mut Receiver) {
+        self.store.delete_session(&rx.sid);
+        self.out
+            .json(serde_json::json!({"type": "done", "ok": true}));
+    }
+
+    /// Connection lost mid-transfer: keep what the resume needs (snapshot
+    /// at its latest state, `.fjpart` files untouched).
+    fn keep_snapshot(&self, rx: &mut Receiver, code: ErrorCode) -> ErrorCode {
+        self.store
+            .save_session(&rx.sid, "recv", &rx.session.snapshot())
+            .ok();
+        code
     }
 
     async fn p3_responder(
@@ -1184,62 +1414,11 @@ impl Engine {
                 Ok(false)
             }
             Action::HashFeed { file } => {
-                // zero-chunk files reach HashFeed without any SaveChunk: make
-                // sure the (empty) target exists before hashing
-                self.ensure_target(rx, out_dir, file)?;
-                let path = rx.files[&file].0.clone();
-                // stream the re-read so multi-GB files never sit in RAM
-                let mut fh = std::fs::File::open(&path).map_err(|_| ErrorCode::StorageFailed)?;
-                let mut buf = vec![0u8; 1024 * 1024];
-                let mut actions: Vec<Action> = vec![];
-                loop {
-                    let n = fh.read(&mut buf).map_err(|_| ErrorCode::StorageFailed)?;
-                    if n == 0 {
-                        break;
-                    }
-                    let acts = rx
-                        .session
-                        .hash_feed(file, &buf[..n])
-                        .map_err(|e| e.code())?;
-                    actions.extend(acts);
-                }
-                // zero-size files only: one empty feed finalizes the digest
-                let size = rx
-                    .session
-                    .manifest()
-                    .and_then(|m| m.file(file))
-                    .map(|e| e.size)
-                    .unwrap_or(0);
-                if size == 0 {
-                    let acts = rx.session.hash_feed(file, &[]).map_err(|e| e.code())?;
-                    actions.extend(acts);
-                }
-                for a in actions {
-                    match a {
-                        Action::Send(bytes) => {
-                            rx.peer
-                                .send_backpressured(0, bytes)
-                                .await
-                                .map_err(|_| ErrorCode::IceFailed)?;
-                        }
-                        notice => {
-                            if self.route_notice(rx, notice).await? {
-                                return Ok(true);
-                            }
-                        }
-                    }
-                }
+                // the re-read runs on its own thread (see pump_jobs)
+                rx.hash_queue.push_back(file);
                 Ok(false)
             }
-            Action::Progress { .. }
-            | Action::FileDone { .. }
-            | Action::Receipt(_)
-            | Action::SaveState
-            | Action::EmitText(_)
-            | Action::FilesAdded(_)
-            | Action::FileRemoved { .. }
-            | Action::Fail { .. }
-            | Action::SessionDone => self.route_notice(rx, a).await,
+            other => self.route_notice(rx, other).await,
         }
     }
 
@@ -1273,47 +1452,70 @@ impl Engine {
                 verified,
             } => {
                 self.out.progress_end();
+                if !rx.done_reported.insert(file) {
+                    return Ok(false);
+                }
+                // routed after the rename: this is the final path
+                let path = rx
+                    .files
+                    .get(&file)
+                    .map(|t| t.final_path.display().to_string());
                 match self.out.mode {
-                    Mode::Json => self.out.json(serde_json::json!({
-                        "type": "fileDone", "file": file, "sha256": hex::encode(sha256),
-                        "verified": verified,
-                    })),
+                    Mode::Json => {
+                        let mut ev = serde_json::json!({
+                            "type": "fileDone", "file": file, "sha256": hex::encode(sha256),
+                            "verified": verified,
+                        });
+                        if let Some(p) = path {
+                            ev["path"] = serde_json::Value::String(p);
+                        }
+                        self.out.json(ev);
+                    }
                     Mode::Human => {
                         eprintln!("file {file}: received verified={verified}");
                         eprintln!("verified: sha256 {}", hex::encode(sha256));
+                        if let Some(p) = path {
+                            eprintln!("saved: {p}");
+                        }
                     }
-                }
-                if let Some((path, _)) = rx.files.get(&file)
-                    && let Ok(f) = std::fs::OpenOptions::new().write(true).open(path)
-                {
-                    let _ = f.sync_all();
                 }
                 Ok(false)
             }
             Action::Receipt(r) => {
-                self.save_receipt(&r);
+                // the core re-sends receipts after a resume: persisting is
+                // idempotent (one file per sid+file), reporting happens once
+                let first = rx.receipt_reported.insert(r.file);
+                let path = rx.files.get(&r.file).map(|t| t.final_path.clone());
+                if first {
+                    self.save_receipt(&r, path.as_deref());
+                } else {
+                    self.store.save_receipt(&r).ok();
+                }
                 Ok(false)
             }
-            Action::Fail { code, msg } => Err(self.fail_event(code, &msg)),
+            Action::Fail { code, msg } => {
+                if matches!(code, ErrorCode::HashMismatch | ErrorCode::PeerCancel) {
+                    self.remove_parts(rx);
+                }
+                Err(self.fail_event(code, &msg))
+            }
             Action::SaveState => {
-                self.store
-                    .save_session(&rx.sid, "recv", &rx.session.snapshot())
-                    .ok();
+                // no snapshot before consent: a refused transfer leaves
+                // nothing a later resume could skip the prompt with
+                if rx.consented && rx.pending_consent.is_none() {
+                    self.store
+                        .save_session(&rx.sid, "recv", &rx.session.snapshot())
+                        .ok();
+                }
                 Ok(false)
             }
             Action::EmitText(t) => {
                 self.out.stderr_line(&format!("text: {}", ui::sanitize(&t)));
                 Ok(false)
             }
-            Action::FilesAdded(files) => {
-                match self.out.mode {
-                    Mode::Json => self.out.json(serde_json::json!({
-                        "type": "filesAdded", "count": files.len(),
-                    })),
-                    Mode::Human => self
-                        .out
-                        .stderr_line(&format!("{} file(s) added to the share", files.len())),
-                }
+            // the entries wait for the consent flow (see receive)
+            Action::FilesAdded(entries) => {
+                rx.pending_consent = Some(entries);
                 Ok(false)
             }
             Action::FileRemoved { file } => {
@@ -1332,7 +1534,18 @@ impl Engine {
         }
     }
 
-    /// Resolve a manifest entry to a path inside out_dir, rejecting any
+    fn emit_files_added(&self, entries: &[FileEntry]) {
+        match self.out.mode {
+            Mode::Json => self.out.json(serde_json::json!({
+                "type": "filesAdded", "count": entries.len(),
+            })),
+            Mode::Human => self
+                .out
+                .stderr_line(&format!("{} file(s) added to the share", entries.len())),
+        }
+    }
+
+    /// Resolve a manifest entry to its path inside out_dir, rejecting any
     /// symlink in the walked components (F5: never writes outside out_dir).
     fn resolve_within(
         out_dir: &Path,
@@ -1350,45 +1563,250 @@ impl Engine {
         Ok(cur)
     }
 
-    /// F4: one up-front prompt listing every existing target file; no
-    /// per-file surprises mid-transfer. Aborts with StorageFailed unless the
-    /// user answers y (or --yes was given).
-    fn preflight_collisions(&self, session: &Session, out_dir: &Path) -> Result<(), ErrorCode> {
-        if self.yes {
-            return Ok(());
+    /// F4/C4: informed consent before anything of `entries` is written. The
+    /// peer is paused first (PAUSE FILE_ALL) so it stops pushing while the
+    /// user reads the list; consent resumes it, a refusal cancels the whole
+    /// session with PATH_REJECTED, no snapshot and no partial file left.
+    async fn consent(
+        &self,
+        rx: &mut Receiver,
+        out_dir: &Path,
+        entries: &[FileEntry],
+        appended: bool,
+    ) -> Result<(), ErrorCode> {
+        for a in rx.session.pause(FILE_ALL) {
+            if self.route_receiver(rx, out_dir, a).await? {
+                return Ok(());
+            }
         }
-        let Some(m) = session.manifest() else {
-            return Ok(());
+        let listing = build_listing(rx.resumed, out_dir, entries);
+        if let Some(rel) = &listing.rejected {
+            self.refuse(rx).await;
+            return Err(self.fail_event(
+                ErrorCode::PathRejected,
+                &format!("path rejected: {rel} (a component is a symlink)"),
+            ));
+        }
+        eprint!("{}", listing.render(appended));
+        let prompt = if appended {
+            "accept these added files?"
+        } else {
+            "accept and write these files?"
         };
-        let hits: Vec<PathBuf> = m
-            .files
-            .iter()
-            .filter_map(|e| Self::resolve_within(out_dir, e).ok())
-            .filter(|p| p.exists())
-            .collect();
-        if hits.is_empty() {
-            return Ok(());
+        let accepted = match self.ask_consent(prompt).await {
+            Ok(accepted) => accepted,
+            Err(code) => {
+                self.refuse(rx).await;
+                return Err(code);
+            }
+        };
+        if !accepted {
+            self.refuse(rx).await;
+            return Err(self.fail_event(
+                ErrorCode::PathRejected,
+                "transfer declined: nothing was written",
+            ));
         }
-        for p in &hits {
-            eprintln!("file exists: {}", p.display());
+        if !appended {
+            rx.consented = true;
         }
-        eprint!("overwrite {} file(s)? [y/N] ", hits.len());
-        let _ = std::io::stderr().flush();
-        let mut line = String::new();
-        let _ = std::io::stdin().lock().read_line(&mut line);
-        if !line.trim().eq_ignore_ascii_case("y") {
-            return Err(ErrorCode::StorageFailed);
+        for a in rx.session.resume(FILE_ALL) {
+            if self.route_receiver(rx, out_dir, a).await? {
+                return Ok(());
+            }
         }
         Ok(())
     }
 
-    /// Open/create the target file once: create parents, and fix the final
-    /// length with `set_len` so a stale larger file cannot leak a tail into
-    /// the hash. On resume the chunks already on disk are kept (same size),
-    /// and missing chunks are rewritten by offset. Overwrite consent is
-    /// settled by preflight_collisions before the transfer starts.
+    /// `--yes` accepts; otherwise an explicit `y` is read from stdin. EOF or
+    /// any other answer refuses (a script that pipes nothing must never
+    /// write files silently).
+    async fn ask_consent(&self, prompt: &str) -> Result<bool, ErrorCode> {
+        if self.yes {
+            return Ok(true);
+        }
+        eprint!("{prompt} [y/N] ");
+        let _ = std::io::stderr().flush();
+        let line = tokio::task::spawn_blocking(|| {
+            let mut line = String::new();
+            let _ = std::io::stdin().lock().read_line(&mut line);
+            line
+        })
+        .await
+        .unwrap_or_default();
+        if line.trim().is_empty() {
+            return Err(self.fail_event(
+                ErrorCode::PathRejected,
+                "no answer on stdin: re-run with --yes to accept the file list non-interactively",
+            ));
+        }
+        Ok(consent_given(&line))
+    }
+
+    /// Refusal: CANCEL to the peer, then every partial file goes.
+    async fn refuse(&self, rx: &mut Receiver) {
+        for a in rx.session.cancel(FILE_ALL) {
+            if let Action::Send(bytes) = a {
+                let _ = rx.peer.send_backpressured(0, bytes).await;
+            }
+        }
+        // let the CANCEL reach the peer before we exit
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        self.remove_parts(rx);
+    }
+
+    /// Progress the off-thread work (re-hash reader, fsync + rename).
+    /// `Ok(true)` = the session finished cleanly.
+    async fn pump_jobs(&self, rx: &mut Receiver, out_dir: &Path) -> Result<bool, ErrorCode> {
+        // a landed rename releases the actions that came with FileDone
+        while rx.finalizing.front().is_some_and(|j| j.done.is_finished()) {
+            let job = rx.finalizing.pop_front().expect("front checked");
+            job.done
+                .await
+                .map_err(|_| ErrorCode::StorageFailed)?
+                .map_err(|_| ErrorCode::StorageFailed)?;
+            if self.settle(rx, out_dir, job.after).await? {
+                return Ok(true);
+            }
+        }
+        // start the next reader (one thread at a time); empty files
+        // finalize inline
+        while rx.hashing.is_none()
+            && let Some(file) = rx.hash_queue.pop_front()
+        {
+            self.ensure_target(rx, out_dir, file)?;
+            if entry_of(&rx.session, file)?.size == 0 {
+                let actions = rx.session.hash_feed(file, &[]).map_err(|e| e.code())?;
+                if self.settle(rx, out_dir, actions).await? {
+                    return Ok(true);
+                }
+            } else {
+                rx.hashing = Some(self.start_hash_job(rx, out_dir, file)?);
+            }
+        }
+        let Some(job) = rx.hashing.as_mut() else {
+            return Ok(false);
+        };
+        let mut actions = Vec::new();
+        loop {
+            match job.slices.try_recv() {
+                Ok(buf) => {
+                    actions.extend(rx.session.hash_feed(job.file, &buf).map_err(|e| e.code())?);
+                }
+                Err(tokio_mpsc::error::TryRecvError::Empty) => break,
+                Err(tokio_mpsc::error::TryRecvError::Disconnected) => {
+                    let job = rx.hashing.take().expect("hashing");
+                    job.reader
+                        .await
+                        .map_err(|_| ErrorCode::StorageFailed)?
+                        .map_err(|_| ErrorCode::StorageFailed)?;
+                    break;
+                }
+            }
+        }
+        self.settle(rx, out_dir, actions).await
+    }
+
+    /// Route the actions of a finished (or still running) re-hash: a
+    /// verified file is renamed first and its actions — the RECEIPT above
+    /// all — follow once the rename landed.
+    async fn settle(
+        &self,
+        rx: &mut Receiver,
+        out_dir: &Path,
+        actions: Vec<Action>,
+    ) -> Result<bool, ErrorCode> {
+        let verified = actions.iter().find_map(|a| match a {
+            Action::FileDone {
+                file,
+                verified: true,
+                ..
+            } => Some(*file),
+            _ => None,
+        });
+        if let Some(file) = verified
+            && self.start_finalize(rx, file)
+        {
+            rx.finalizing.back_mut().expect("just pushed").after = actions;
+            return Ok(false);
+        }
+        for a in actions {
+            if self.route_receiver(rx, out_dir, a).await? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// fsync + rename of a verified `.fjpart` on a blocking thread; the
+    /// accompanying actions wait in the job (`after`). False when the file
+    /// has no open partial (already finalized): the caller routes the
+    /// actions directly.
+    fn start_finalize(&self, rx: &mut Receiver, file: u16) -> bool {
+        let Some(target) = rx.files.get_mut(&file) else {
+            return false;
+        };
+        let Some(f) = target.handle.take() else {
+            return false;
+        };
+        let (part, final_path) = (target.part_path.clone(), target.final_path.clone());
+        let done = tokio::task::spawn_blocking(move || {
+            f.sync_all()?;
+            std::fs::rename(&part, &final_path)?;
+            Ok::<(), std::io::Error>(())
+        });
+        rx.finalizing.push_back(FinalizeJob {
+            done,
+            after: vec![],
+        });
+        true
+    }
+
+    /// Files the snapshot marks verified whose rename never landed (crash
+    /// between verification and rename): renamed now, only when the content
+    /// still hashes to the manifest entry.
+    async fn finalize_leftovers(&self, rx: &mut Receiver, out_dir: &Path) -> Result<(), ErrorCode> {
+        let Some(m) = rx.session.manifest() else {
+            return Ok(());
+        };
+        let mut leftovers = Vec::new();
+        for e in &m.files {
+            if !rx.session.file_done(e.id) {
+                continue;
+            }
+            let final_path = Self::resolve_within(out_dir, e)?;
+            let rel = format!("{}{PART_SUFFIX}", rel_path(&e.path, &e.name));
+            let part = part_path_of(&final_path);
+            if std::fs::symlink_metadata(&final_path).is_err()
+                && std::fs::symlink_metadata(&part).is_ok()
+            {
+                leftovers.push((e.clone(), final_path, part, rel));
+            }
+        }
+        for (e, final_path, part, rel) in leftovers {
+            let f = open_part_read(out_dir, &rel)?;
+            let want = e.sha256.clone();
+            tokio::task::spawn_blocking(move || {
+                if sha256_reader(&mut &f)? != want {
+                    return Ok::<bool, std::io::Error>(false);
+                }
+                f.sync_all()?;
+                std::fs::rename(&part, &final_path)?;
+                Ok(true)
+            })
+            .await
+            .map_err(|_| ErrorCode::StorageFailed)?
+            .map_err(|_| ErrorCode::StorageFailed)?;
+        }
+        Ok(())
+    }
+
+    /// Open (create if missing) the `.fjpart` of a manifest entry once, so
+    /// chunks are written by offset into it. A stale longer partial cannot
+    /// leak a tail into the hash: the length is fixed to the entry size when
+    /// it differs. Overwrite consent is settled by `consent` beforehand.
     fn ensure_target(&self, rx: &mut Receiver, out_dir: &Path, file: u16) -> Result<(), ErrorCode> {
-        if rx.files.contains_key(&file) {
+        if rx.files.get(&file).is_some_and(|t| t.handle.is_some()) {
             return Ok(());
         }
         let entry = rx
@@ -1396,27 +1814,19 @@ impl Engine {
             .manifest()
             .and_then(|m| m.file(file).cloned())
             .ok_or(ErrorCode::ProtoMalformed)?;
-        let path = Self::resolve_within(out_dir, &entry)?;
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|_| ErrorCode::StorageFailed)?;
-        }
-        let mut opts = std::fs::OpenOptions::new();
-        opts.create(true).write(true).truncate(false);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            // F5: O_NOFOLLOW — the final component must not be a symlink
-            // either (TOCTOU hardening on top of resolve_within)
-            opts.custom_flags(0x80000);
-        }
-        let f = opts.open(&path).map_err(|e| match e.raw_os_error() {
-            // ELOOP: O_NOFOLLOW hit a symlink
-            Some(17) => ErrorCode::PathRejected,
-            _ => ErrorCode::StorageFailed,
-        })?;
-        f.set_len(entry.size)
-            .map_err(|_| ErrorCode::StorageFailed)?;
-        rx.files.insert(file, (path, Some(f)));
+        let final_path = Self::resolve_within(out_dir, &entry)?;
+        let part_path = part_path_of(&final_path);
+        let rel = format!("{}{PART_SUFFIX}", rel_path(&entry.path, &entry.name));
+        let f = open_part_write(out_dir, &rel)?;
+        fix_len(&f, entry.size)?;
+        rx.files.insert(
+            file,
+            Target {
+                final_path,
+                part_path,
+                handle: Some(f),
+            },
+        );
         Ok(())
     }
 
@@ -1429,22 +1839,406 @@ impl Engine {
         data: &[u8],
     ) -> Result<(), ErrorCode> {
         self.ensure_target(rx, out_dir, file)?;
-        let chunk_size = rx
-            .session
-            .manifest()
-            .and_then(|m| m.file(file))
-            .map(|e| e.chunk_size as u64)
-            .ok_or(ErrorCode::ProtoMalformed)?;
-        let (_path, handle) = rx.files.get_mut(&file).ok_or(ErrorCode::StorageFailed)?;
-        let f = handle.as_mut().ok_or(ErrorCode::StorageFailed)?;
-        f.write_at(data, index * chunk_size)
+        let chunk_size = entry_of(&rx.session, file)?.chunk_size as u64;
+        let handle = rx
+            .files
+            .get_mut(&file)
+            .and_then(|t| t.handle.as_mut())
+            .ok_or(ErrorCode::StorageFailed)?;
+        handle
+            .write_at(data, index * chunk_size)
             .map_err(|_| ErrorCode::StorageFailed)?;
         Ok(())
+    }
+
+    /// Reader thread for the whole-file re-hash: the `.fjpart` is read in
+    /// 1 MiB slices into a small channel, so the main loop keeps draining
+    /// frames while the digest is computed.
+    fn start_hash_job(
+        &self,
+        rx: &mut Receiver,
+        out_dir: &Path,
+        file: u16,
+    ) -> Result<HashJob, ErrorCode> {
+        self.ensure_target(rx, out_dir, file)?;
+        let entry = entry_of(&rx.session, file)?;
+        let rel = format!("{}{PART_SUFFIX}", rel_path(&entry.path, &entry.name));
+        let f = open_part_read(out_dir, &rel)?;
+        let size = entry.size;
+        let (tx, slices) = tokio_mpsc::channel::<Vec<u8>>(2);
+        let reader = tokio::task::spawn_blocking(move || {
+            let mut f = f;
+            let mut remaining = size;
+            let mut buf = vec![0u8; HASH_SLICE];
+            while remaining > 0 {
+                let n = remaining.min(HASH_SLICE as u64) as usize;
+                f.read_exact(&mut buf[..n])?;
+                // the consumer is gone: stop reading
+                if tx.blocking_send(buf[..n].to_vec()).is_err() {
+                    return Ok(());
+                }
+                remaining -= n as u64;
+            }
+            Ok(())
+        });
+        Ok(HashJob {
+            file,
+            slices,
+            reader,
+        })
+    }
+
+    /// Delete every not-yet-finalized `.fjpart` (CANCEL, hash mismatch,
+    /// refusal). A lost connection keeps them: resume continues into them.
+    fn remove_parts(&self, rx: &mut Receiver) {
+        for t in rx.files.values_mut() {
+            t.handle = None;
+            let _ = std::fs::remove_file(&t.part_path);
+        }
     }
 }
 
 // ---------------------------------------------------------------------------
-// plumbing
+// receiver plumbing
+// ---------------------------------------------------------------------------
+
+/// One file being received: chunks are written to `part_path`
+/// (`<final>.fjpart`); the rename to `final_path` happens on
+/// `FileDone { verified: true }`.
+struct Target {
+    final_path: PathBuf,
+    part_path: PathBuf,
+    /// write handle to the partial file; None once it was renamed
+    handle: Option<std::fs::File>,
+}
+
+/// Whole-file re-hash running on a blocking thread.
+struct HashJob {
+    file: u16,
+    slices: tokio_mpsc::Receiver<Vec<u8>>,
+    reader: tokio::task::JoinHandle<std::io::Result<()>>,
+}
+
+/// fsync + rename of a verified file on a blocking thread; the actions that
+/// came with `FileDone` (the RECEIPT above all) are routed once it landed.
+struct FinalizeJob {
+    done: tokio::task::JoinHandle<std::io::Result<()>>,
+    after: Vec<Action>,
+}
+
+struct Receiver {
+    session: Session,
+    peer: Arc<PeerHandle>,
+    sid: String,
+    files: HashMap<u16, Target>,
+    /// consent for the initial manifest was given (no snapshot before)
+    consented: bool,
+    /// entries of a live APPEND waiting for the consent flow
+    pending_consent: Option<Vec<FileEntry>>,
+    /// resumed session: its own `.fjpart` files are not collisions
+    resumed: bool,
+    frames: tokio_mpsc::Receiver<Vec<u8>>,
+    hash_queue: VecDeque<u16>,
+    hashing: Option<HashJob>,
+    finalizing: VecDeque<FinalizeJob>,
+    /// files whose FileDone / receipt were already reported
+    done_reported: HashSet<u16>,
+    receipt_reported: HashSet<u16>,
+    /// signaling relay (relay mode); kept alive through the transfer loop
+    /// (pairing is over, nothing is read from it any more)
+    #[allow(dead_code)]
+    relay: Option<RelayHandle>,
+}
+
+impl Receiver {
+    fn needs_consent(&self) -> bool {
+        self.pending_consent.is_some() || (!self.consented && self.session.manifest().is_some())
+    }
+}
+
+/// Relative output path of an entry ("path/name").
+fn rel_path(dir: &str, name: &str) -> String {
+    if dir.is_empty() {
+        name.to_string()
+    } else {
+        format!("{dir}/{name}")
+    }
+}
+
+/// `<final>.fjpart`: the in-progress file next to its final name.
+fn part_path_of(final_path: &Path) -> PathBuf {
+    let mut s = final_path.as_os_str().to_os_string();
+    s.push(PART_SUFFIX);
+    PathBuf::from(s)
+}
+
+/// Manifest entry `file` (PROTO_MALFORMED when the core asks for an
+/// unknown id).
+fn entry_of(session: &Session, file: u16) -> Result<FileEntry, ErrorCode> {
+    session
+        .manifest()
+        .and_then(|m| m.file(file).cloned())
+        .ok_or(ErrorCode::ProtoMalformed)
+}
+
+/// True while the peer paused every file of the manifest.
+fn everything_paused(session: &Session) -> bool {
+    session
+        .manifest()
+        .is_some_and(|m| m.files.iter().all(|f| session.is_paused(f.id)))
+}
+
+/// The consent prompt accepts exactly `y` (case-insensitive).
+fn consent_given(line: &str) -> bool {
+    line.trim().eq_ignore_ascii_case("y")
+}
+
+/// Fix the partial file's length to the entry size, only when it differs
+/// (a resumed partial keeps its content; a stale longer one loses its tail).
+fn fix_len(f: &std::fs::File, size: u64) -> Result<(), ErrorCode> {
+    let have = f.metadata().map_err(|_| ErrorCode::StorageFailed)?.len();
+    if have != size {
+        f.set_len(size).map_err(|_| ErrorCode::StorageFailed)?;
+    }
+    Ok(())
+}
+
+/// An entry whose name or any path component starts with '.'.
+fn is_hidden(entry: &FileEntry) -> bool {
+    entry
+        .path
+        .split('/')
+        .chain(std::iter::once(entry.name.as_str()))
+        .any(|c| c.starts_with('.'))
+}
+
+/// What the user is asked to accept before anything is written.
+struct Listing {
+    out_dir: PathBuf,
+    total: u64,
+    /// (relative path, size, flags)
+    rows: Vec<(String, u64, Vec<&'static str>)>,
+    free_bytes: Option<u64>,
+    /// first entry whose target path contains a symlink (never written)
+    rejected: Option<String>,
+}
+
+/// Inspect every target: existing final files and (on a fresh session)
+/// stale `.fjpart` files are collisions, hidden entries are flagged, and a
+/// symlinked component fails the transfer instead of dropping the entry.
+fn build_listing(resumed: bool, out_dir: &Path, entries: &[FileEntry]) -> Listing {
+    let mut rows = Vec::with_capacity(entries.len());
+    let mut total = 0u64;
+    let mut rejected = None;
+    for e in entries {
+        let rel = rel_path(&e.path, &e.name);
+        let Ok(final_path) = Engine::resolve_within(out_dir, e) else {
+            if rejected.is_none() {
+                rejected = Some(rel);
+            }
+            continue;
+        };
+        let mut flags: Vec<&'static str> = Vec::new();
+        if is_hidden(e) {
+            flags.push("hidden");
+        }
+        if std::fs::symlink_metadata(&final_path).is_ok() {
+            flags.push("exists: replaced");
+        }
+        // a resumed session continues into its own partials
+        if !resumed && std::fs::symlink_metadata(part_path_of(&final_path)).is_ok() {
+            flags.push("stale .fjpart: replaced");
+        }
+        total += e.size;
+        rows.push((rel, e.size, flags));
+    }
+    Listing {
+        out_dir: out_dir.to_path_buf(),
+        total,
+        rows,
+        free_bytes: free_bytes(out_dir),
+        rejected,
+    }
+}
+
+impl Listing {
+    fn render(&self, added: bool) -> String {
+        let mut s = String::new();
+        let noun = if added { "file(s) added" } else { "file(s)" };
+        s.push_str(&format!(
+            "{} {noun}, total {} → {}\n",
+            self.rows.len(),
+            ui::mib_pub(self.total),
+            self.out_dir.display()
+        ));
+        for (rel, size, flags) in self.rows.iter().take(LISTING_MAX_NAMES) {
+            s.push_str(&format!("  {}  {}", ui::sanitize(rel), ui::mib_pub(*size)));
+            if !flags.is_empty() {
+                s.push_str(&format!("  ({})", flags.join(", ")));
+            }
+            s.push('\n');
+        }
+        let more = self.rows.len().saturating_sub(LISTING_MAX_NAMES);
+        if more > 0 {
+            s.push_str(&format!("… and {more} more\n"));
+        }
+        if let Some(free) = self.free_bytes
+            && free < self.total
+        {
+            s.push_str(&format!(
+                "warning: only {} free in {}, the transfer needs {}\n",
+                ui::mib_pub(free),
+                self.out_dir.display(),
+                ui::mib_pub(self.total)
+            ));
+        }
+        s
+    }
+}
+
+/// Bytes available to this user on the output directory's filesystem.
+#[cfg(unix)]
+fn free_bytes(dir: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+    // SAFETY: statvfs only writes into the zeroed struct
+    let mut st = unsafe { std::mem::zeroed::<libc::statvfs>() };
+    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    let unit = if st.f_frsize > 0 {
+        st.f_frsize
+    } else {
+        st.f_bsize
+    } as u64;
+    Some(st.f_bavail as u64 * unit)
+}
+
+#[cfg(not(unix))]
+fn free_bytes(_dir: &Path) -> Option<u64> {
+    None
+}
+
+/// Create the output directory if needed (the user's own path: symlinks
+/// along it are the user's choice).
+#[cfg(unix)]
+fn prepare_out_dir(out_dir: &Path) -> Result<(), ErrorCode> {
+    std::fs::create_dir_all(out_dir).map_err(|_| ErrorCode::StorageFailed)
+}
+
+/// Open `rel` (a validated "path/name.fjpart") under `out_dir` without
+/// ever following a symlink: every directory component is opened relative
+/// to its parent with O_NOFOLLOW (created with mkdirat when missing, then
+/// opened with O_NOFOLLOW as well) and the final component likewise.
+/// ELOOP (and ENOTDIR: a file where a directory is needed) = PATH_REJECTED.
+#[cfg(unix)]
+fn open_within(
+    out_dir: &Path,
+    rel: &str,
+    flags: libc::c_int,
+    mode: libc::mode_t,
+) -> Result<std::fs::File, ErrorCode> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::fs::OpenOptionsExt;
+
+    const DIR_FLAGS: libc::c_int =
+        libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_RDONLY;
+    let map = |e: std::io::Error| match e.raw_os_error() {
+        Some(libc::ELOOP) | Some(libc::ENOTDIR) => ErrorCode::PathRejected,
+        _ => ErrorCode::StorageFailed,
+    };
+    // the core validates components; "." / ".." / NUL are refused here too
+    let component = |comp: &str| -> Result<CString, ErrorCode> {
+        if comp.is_empty() || comp == "." || comp == ".." {
+            return Err(ErrorCode::PathRejected);
+        }
+        CString::new(comp).map_err(|_| ErrorCode::PathRejected)
+    };
+    // the user's directory itself may be reached through symlinks
+    let mut dir = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(out_dir)
+        .map_err(|_| ErrorCode::StorageFailed)?;
+    let comps: Vec<&str> = rel.split('/').collect();
+    let (name, dirs) = comps.split_last().expect("non-empty relative path");
+    for comp in dirs {
+        let c = component(comp)?;
+        // SAFETY: openat/mkdirat only act on the path below the open directory
+        unsafe {
+            let mut fd = libc::openat(dir.as_raw_fd(), c.as_ptr(), DIR_FLAGS);
+            if fd < 0 {
+                let e = std::io::Error::last_os_error();
+                if e.raw_os_error() != Some(libc::ENOENT) {
+                    return Err(map(e));
+                }
+                // created, then opened with O_NOFOLLOW like everything
+                // else: a symlink that appears in between is refused, not
+                // followed
+                if libc::mkdirat(dir.as_raw_fd(), c.as_ptr(), 0o777) != 0 {
+                    return Err(map(std::io::Error::last_os_error()));
+                }
+                fd = libc::openat(dir.as_raw_fd(), c.as_ptr(), DIR_FLAGS);
+                if fd < 0 {
+                    return Err(map(std::io::Error::last_os_error()));
+                }
+            }
+            dir = std::fs::File::from_raw_fd(fd);
+        }
+    }
+    let c = component(name)?;
+    // SAFETY: as above; the final component gets the caller's flags
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            c.as_ptr(),
+            libc::O_NOFOLLOW | libc::O_CLOEXEC | flags,
+            mode,
+        )
+    };
+    if fd < 0 {
+        return Err(map(std::io::Error::last_os_error()));
+    }
+    // SAFETY: fd is a fresh, owned descriptor
+    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+}
+
+/// Open the `.fjpart` at `rel` for writing (created when missing), never
+/// following a symlink (see `open_within`).
+#[cfg(unix)]
+fn open_part_write(out_dir: &Path, rel: &str) -> Result<std::fs::File, ErrorCode> {
+    prepare_out_dir(out_dir)?;
+    open_within(out_dir, rel, libc::O_CREAT | libc::O_WRONLY, 0o644)
+}
+
+/// Open it for reading (the re-hash) without following a symlink.
+#[cfg(unix)]
+fn open_part_read(out_dir: &Path, rel: &str) -> Result<std::fs::File, ErrorCode> {
+    open_within(out_dir, rel, libc::O_RDONLY, 0)
+}
+
+#[cfg(not(unix))]
+fn open_part_write(out_dir: &Path, rel: &str) -> Result<std::fs::File, ErrorCode> {
+    let path = out_dir.join(rel);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|_| ErrorCode::StorageFailed)?;
+    }
+    std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|_| ErrorCode::StorageFailed)
+}
+
+#[cfg(not(unix))]
+fn open_part_read(out_dir: &Path, rel: &str) -> Result<std::fs::File, ErrorCode> {
+    std::fs::File::open(out_dir.join(rel)).map_err(|_| ErrorCode::StorageFailed)
+}
+
+// ---------------------------------------------------------------------------
+// signaling relay
 // ---------------------------------------------------------------------------
 
 /// Signaling-relay transport for the pairing blobs (Wormhole-style):
@@ -1454,6 +2248,9 @@ impl Engine {
 pub struct RelayHandle {
     inbound: std_mpsc::Receiver<RelayEvent>,
     outbound: std_mpsc::Sender<String>,
+    /// set once every pairing blob went through: the forwarder stops
+    /// queueing whatever the relay sends afterwards
+    pairing_complete: Arc<AtomicBool>,
 }
 
 /// One-line pairing code (Wormhole style): `fj-<room8>-<passphrase>`.
@@ -1505,32 +2302,37 @@ impl RelayHandle {
         )))
         .await
         .map_err(|_| ErrorCode::IceFailed)?;
-        let (blob_tx, blob_rx) = std_mpsc::channel::<RelayEvent>();
+        let (blob_tx, blob_rx) = std_mpsc::sync_channel::<RelayEvent>(RELAY_QUEUE);
         let (out_tx, out_rx) = std_mpsc::channel::<String>();
-        // drive the websocket with two forwarders: inbound → blob_rx,
-        // outbound ← out_rx (std channels; no select needed)
+        // drive the websocket with two forwarders: inbound → blob_rx (a
+        // bounded queue, so a flooding relay only loses its own flood, and
+        // nothing is forwarded once pairing is complete), outbound ← out_rx
+        // (std channels; no select needed)
         let in_tx = blob_tx.clone();
+        let pairing_complete = Arc::new(AtomicBool::new(false));
+        let complete = pairing_complete.clone();
         tokio::spawn(async move {
             while let Some(Ok(m)) = stream.next().await {
                 let tokio_tungstenite::tungstenite::Message::Text(line) = m else {
                     continue;
                 };
+                if complete.load(Ordering::SeqCst) {
+                    continue;
+                }
                 let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else {
                     continue;
                 };
-                match v.get("t").and_then(|t| t.as_str()) {
-                    Some("msg") => {
-                        if let Some(d) = v.get("data").and_then(|d| d.as_str()) {
-                            let _ = in_tx.send(RelayEvent::Blob(d.to_string()));
-                        }
-                    }
-                    Some("peer-joined") => {
-                        let _ = in_tx.send(RelayEvent::PeerJoined);
-                    }
-                    Some("peer-left") | Some("error") => {
-                        let _ = in_tx.send(RelayEvent::Gone);
-                    }
-                    _ => {}
+                let event = match v.get("t").and_then(|t| t.as_str()) {
+                    Some("msg") => v
+                        .get("data")
+                        .and_then(|d| d.as_str())
+                        .map(|d| RelayEvent::Blob(d.to_string())),
+                    Some("peer-joined") => Some(RelayEvent::PeerJoined),
+                    Some("peer-left") | Some("error") => Some(RelayEvent::Gone),
+                    _ => None,
+                };
+                if let Some(ev) = event {
+                    let _ = in_tx.try_send(ev);
                 }
             }
         });
@@ -1548,7 +2350,13 @@ impl RelayHandle {
         Ok(RelayHandle {
             inbound: blob_rx,
             outbound: out_tx,
+            pairing_complete,
         })
+    }
+
+    /// Pairing is over: stop forwarding relay messages to the queue.
+    pub fn pairing_complete(&self) {
+        self.pairing_complete.store(true, Ordering::SeqCst);
     }
 
     /// Wait until the peer joined (sender must wait before sending blob-1).
@@ -1592,36 +2400,18 @@ fn tungstenite_text(line: &str) -> tokio_tungstenite::tungstenite::Message {
     tokio_tungstenite::tungstenite::Message::Text(line.to_string())
 }
 
-fn rel_path(dir: &str, name: &str) -> String {
-    if dir.is_empty() {
-        name.to_string()
-    } else {
-        format!("{dir}/{name}")
-    }
-}
-
 struct SendCtx {
     session: Session,
     peer: Arc<PeerHandle>,
     #[allow(dead_code)]
     passphrase: String,
     sid: String,
-    frames: std_mpsc::Receiver<Vec<u8>>,
+    frames: tokio_mpsc::Receiver<Vec<u8>>,
     /// channels actually negotiated for this context (resume-safe)
     channels: usize,
-}
-
-struct Receiver {
-    session: Session,
-    peer: Arc<PeerHandle>,
-    sid: String,
-    files: HashMap<u16, (PathBuf, Option<std::fs::File>)>,
-    preflighted: bool,
-    frames: std_mpsc::Receiver<Vec<u8>>,
-    /// signaling relay (relay mode); kept alive through the transfer loop —
-    /// read only for the p3 blob-4 emission during pairing
-    #[allow(dead_code)]
-    relay: Option<RelayHandle>,
+    /// files whose FileDone / receipt were already reported
+    done_reported: HashSet<u16>,
+    receipt_reported: HashSet<u16>,
 }
 
 /// Read one stdin line: in JSON mode the line is an NDJSON event and the
@@ -1678,10 +2468,6 @@ impl TakeReader {
         Ok(buf)
     }
 }
-
-// keep tokio_mpsc in scope for future text-chat wiring
-#[allow(unused_imports)]
-use tokio_mpsc as _tokio_mpsc;
 
 #[cfg(test)]
 mod code_tests {
@@ -1766,5 +2552,206 @@ mod resolve_tests {
         let p = Engine::resolve_within(&dir, &entry("sub/dir", "x.bin")).unwrap();
         assert_eq!(p, dir.join("sub/dir/x.bin"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod target_tests {
+    use super::{
+        build_listing, consent_given, fix_len, is_hidden, open_part_read, open_part_write,
+        part_path_of,
+    };
+    use fj_protocol::ErrorCode;
+    use fj_protocol::manifest::FileEntry;
+    use std::io::Read;
+    use std::os::unix::fs::FileExt;
+    use std::path::{Path, PathBuf};
+
+    fn entry(path: &str, name: &str) -> FileEntry {
+        FileEntry {
+            id: 0,
+            name: name.into(),
+            path: path.into(),
+            size: 1,
+            chunks: 1,
+            chunk_size: 16384,
+            sha256: "a".repeat(64),
+            supersedes: None,
+        }
+    }
+
+    fn unique_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default();
+        let d =
+            std::env::temp_dir().join(format!("fj-target-{tag}-{}-{nanos}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).expect("tempdir");
+        d
+    }
+
+    fn read_back(dir: &Path, rel: &str) -> Vec<u8> {
+        let mut buf = Vec::new();
+        open_part_read(dir, rel)
+            .unwrap()
+            .read_to_end(&mut buf)
+            .unwrap();
+        buf
+    }
+
+    #[test]
+    fn part_open_creates_missing_directories_and_sizes_only_on_difference() {
+        let dir = unique_dir("create");
+        let f = open_part_write(&dir, "sub/dir/x.bin.fjpart").expect("created");
+        assert!(dir.join("sub/dir").is_dir(), "missing directories created");
+        fix_len(&f, 10).unwrap();
+        f.write_all_at(b"0123456789", 0).unwrap();
+        drop(f);
+        // reopened at the same size: content untouched (set_len skipped)
+        let f = open_part_write(&dir, "sub/dir/x.bin.fjpart").unwrap();
+        fix_len(&f, 10).unwrap();
+        drop(f);
+        assert_eq!(read_back(&dir, "sub/dir/x.bin.fjpart"), b"0123456789");
+        // a different size truncates (a stale longer partial loses its tail)
+        let f = open_part_write(&dir, "sub/dir/x.bin.fjpart").unwrap();
+        fix_len(&f, 4).unwrap();
+        drop(f);
+        assert_eq!(read_back(&dir, "sub/dir/x.bin.fjpart"), b"0123");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn part_open_refuses_symlink_component_and_writes_nothing_outside() {
+        let dir = unique_dir("symcomp");
+        let outside = unique_dir("symcomp-outside");
+        std::os::unix::fs::symlink(&outside, dir.join("destino")).expect("symlink");
+        let e = open_part_write(&dir, "destino/x.bin.fjpart").unwrap_err();
+        assert_eq!(e, ErrorCode::PathRejected);
+        assert!(
+            std::fs::read_dir(&outside).unwrap().next().is_none(),
+            "nothing created through the symlink"
+        );
+        assert!(!dir.join("destino").join("x.bin.fjpart").exists());
+        // the preflight listing rejects the same entry up front
+        let e = super::Engine::resolve_within(&dir, &entry("destino", "x.bin")).unwrap_err();
+        assert_eq!(e, ErrorCode::PathRejected);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn part_open_maps_eloop_on_symlink_target() {
+        let dir = unique_dir("symfinal");
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, b"original").unwrap();
+        std::os::unix::fs::symlink(&victim, dir.join("x.bin.fjpart")).expect("symlink");
+        let e = open_part_write(&dir, "x.bin.fjpart").unwrap_err();
+        assert_eq!(e, ErrorCode::PathRejected, "ELOOP maps to PATH_REJECTED");
+        assert_eq!(
+            std::fs::read(&victim).unwrap(),
+            b"original",
+            "the symlink target is untouched"
+        );
+        // a symlinked directory in the middle is refused as well
+        std::os::unix::fs::symlink(&dir, dir.join("loop")).unwrap();
+        assert_eq!(
+            open_part_write(&dir, "loop/y.bin.fjpart").unwrap_err(),
+            ErrorCode::PathRejected
+        );
+        assert!(!dir.join("y.bin.fjpart").exists());
+        // a regular file where a directory is needed
+        std::fs::write(dir.join("file.txt"), b"f").unwrap();
+        assert_eq!(
+            open_part_write(&dir, "file.txt/z.bin.fjpart").unwrap_err(),
+            ErrorCode::PathRejected
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn listing_flags_hidden_existing_and_stale_partials() {
+        let dir = unique_dir("listing");
+        std::fs::write(dir.join("exists.bin"), b"old").unwrap();
+        std::fs::write(dir.join("stale.bin.fjpart"), b"junk").unwrap();
+        let entries = vec![
+            entry("", "fresh.bin"),
+            entry("", "exists.bin"),
+            entry("", "stale.bin"),
+            entry(".config", "settings.toml"),
+        ];
+        let l = build_listing(false, &dir, &entries);
+        assert!(l.rejected.is_none());
+        assert_eq!(l.total, 4);
+        assert_eq!(l.rows[0].2, Vec::<&str>::new());
+        assert_eq!(l.rows[1].2, vec!["exists: replaced"]);
+        assert_eq!(l.rows[2].2, vec!["stale .fjpart: replaced"]);
+        assert_eq!(l.rows[3].2, vec!["hidden"]);
+        assert_eq!(l.rows[3].0, ".config/settings.toml");
+        let text = l.render(false);
+        assert!(
+            text.starts_with(&format!("4 file(s), total 4 B → {}\n", dir.display())),
+            "{text}"
+        );
+        assert!(
+            text.contains("  exists.bin  1 B  (exists: replaced)\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("  .config/settings.toml  1 B  (hidden)\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("  stale.bin  1 B  (stale .fjpart: replaced)\n"),
+            "{text}"
+        );
+        // a resumed session continues into its own partials: no collision
+        let l = build_listing(true, &dir, &entries);
+        assert_eq!(l.rows[2].2, Vec::<&str>::new());
+        assert!(
+            l.render(false).contains("  stale.bin  1 B\n"),
+            "{}",
+            l.render(false)
+        );
+        // a symlinked entry fails the transfer instead of being dropped
+        std::os::unix::fs::symlink("/tmp", dir.join("fresh.bin")).unwrap();
+        let l = build_listing(false, &dir, &entries);
+        assert_eq!(l.rejected.as_deref(), Some("fresh.bin"));
+        assert_eq!(l.rows.len(), 3, "the rejected entry is not listed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn listing_caps_names_at_twenty() {
+        let dir = unique_dir("cap");
+        let entries: Vec<FileEntry> = (0..25).map(|i| entry("", &format!("f{i}.bin"))).collect();
+        let text = build_listing(false, &dir, &entries).render(false);
+        assert!(text.starts_with("25 file(s), total 25 B → "), "{text}");
+        assert!(text.contains("\n  f19.bin  1 B\n"), "{text}");
+        assert!(!text.contains("f20.bin"), "{text}");
+        assert!(text.contains("… and 5 more\n"), "{text}");
+        let added = build_listing(false, &dir, &entries).render(true);
+        assert!(added.starts_with("25 file(s) added, total"), "{added}");
+    }
+
+    #[test]
+    fn consent_needs_exactly_y() {
+        assert!(consent_given("y\n") && consent_given(" Y "));
+        for other in ["", "\n", "n", "yes", "yes please", "ya"] {
+            assert!(!consent_given(other), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn hidden_entries_are_dot_components() {
+        assert!(!is_hidden(&entry("a/b", "plain.txt")));
+        assert!(is_hidden(&entry("", ".bashrc")));
+        assert!(is_hidden(&entry(".config/app", "settings.toml")));
+        assert!(is_hidden(&entry("a/.b", "c")));
+        assert_eq!(
+            part_path_of(Path::new("/x/y.bin")),
+            PathBuf::from("/x/y.bin.fjpart")
+        );
     }
 }

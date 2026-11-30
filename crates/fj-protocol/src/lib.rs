@@ -62,6 +62,18 @@ pub const MAX_TOTAL_CHUNKS: u64 = 1 << 27;
 pub const MAX_PATH_BYTES: usize = 1024;
 pub const MAX_NAME_BYTES: usize = 255;
 pub const MAX_TEXT_BYTES: usize = 32 * 1024;
+/// Largest serialized MANIFEST sent as one `Frame::Manifest` (wire v1
+/// compatibility: byte-identical to the pre-multi-part format). Larger
+/// manifests travel as MANIFEST_BEGIN + MANIFEST_PART frames of at most this
+/// many payload bytes each.
+pub const MANIFEST_INLINE_MAX: usize = 48 * 1024;
+/// Hard cap on one serialized MANIFEST (sender rejects, receiver fails
+/// closed above it). 8 MiB; every valid manifest is far smaller.
+pub const MANIFEST_MAX_BYTES: usize = 8 * 1024 * 1024;
+/// Largest non-CHUNK frame (header + payload + GCM tag) the session will
+/// encrypt. webrtc-rs rejects SCTP messages above 64 KiB, so a larger
+/// control frame can never reach the peer: it fails the session instead.
+pub const MAX_CONTROL_FRAME: usize = 64 * 1024;
 
 pub const CHANNELS_MAX: usize = 4;
 pub const RECEIVERS_MAX: usize = 4;

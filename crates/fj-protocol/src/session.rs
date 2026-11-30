@@ -20,13 +20,13 @@ use crate::bitmap::{Bitmap, BitmapJson};
 use crate::crypto::{self, Dir, Key32};
 use crate::envelope::{Envelope1, Envelope2, Envelope3, Envelope4, PairingMode, validate_env1};
 use crate::error::{Error, ErrorCode, Result, err};
-use crate::frame::{CAPS_APPEND, CAPS_LIVE, CAPS_SYNC, Frame};
+use crate::frame::{CAPS_APPEND, CAPS_LIVE, CAPS_SYNC, Frame, FrameType};
 use crate::manifest::{FileSpec, Manifest, build_entry, build_manifest, validate_entry};
 use crate::pake::{AttemptLimiter, PakeSide};
 use crate::receipt::{Receipt, ReceiptMsg};
 use crate::{
-    FILE_ALL, MAX_CHUNK_DATA, MAX_TEXT_BYTES, PROTOCOL_VERSION, SAVE_EVERY_CHUNKS, WORDS_DEFAULT,
-    words,
+    FILE_ALL, MANIFEST_INLINE_MAX, MANIFEST_MAX_BYTES, MAX_CHUNK_DATA, MAX_CONTROL_FRAME,
+    MAX_TEXT_BYTES, PROTOCOL_VERSION, SAVE_EVERY_CHUNKS, WORDS_DEFAULT, words,
 };
 
 use crate::crypto::Dir::{InitiatorToResponder, ResponderToInitiator};
@@ -155,6 +155,10 @@ struct FileSnap {
     dups: u64,
     #[serde(default)]
     gzip: Option<bool>,
+    /// R1: the RECEIPT this side produced for the file (responder only).
+    /// Absent on snapshots written before it was persisted.
+    #[serde(default)]
+    receipt: Option<ReceiptMsg>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -205,6 +209,101 @@ struct FileState {
     wire_bytes: u64,
     dups: u64,
     gzip: Option<bool>,
+    /// Responder: the RECEIPT sent for this file, kept so a resume can
+    /// re-send it when the initiator never saw it (R1).
+    receipt: Option<ReceiptMsg>,
+}
+
+/// R2: multi-part MANIFEST being reassembled (responder).
+struct ManifestRx {
+    total_len: usize,
+    parts: usize,
+    /// Part payloads indexed by seq; `None` = not received (yet).
+    data: Vec<Option<Vec<u8>>>,
+    /// Parts received so far; parts arrive in order, so this is the seq of
+    /// the next part still expected.
+    got: usize,
+}
+
+/// R2: number of MANIFEST_PARTs a serialized manifest of `total_len` bytes
+/// is cut into (only called above `MANIFEST_INLINE_MAX`).
+fn manifest_parts(total_len: usize) -> usize {
+    total_len.div_ceil(MANIFEST_INLINE_MAX)
+}
+
+impl ManifestRx {
+    /// Assembler for a MANIFEST_BEGIN, or `None` on parameters no sender
+    /// may produce: empty or above `MANIFEST_MAX_BYTES`, or a part count
+    /// other than `ceil(total_len / MANIFEST_INLINE_MAX)` (every part but
+    /// the last is exactly `MANIFEST_INLINE_MAX` bytes).
+    fn new(total_len: usize, parts: usize) -> Option<ManifestRx> {
+        if total_len == 0 || total_len > MANIFEST_MAX_BYTES || parts != manifest_parts(total_len) {
+            return None;
+        }
+        Some(ManifestRx {
+            total_len,
+            parts,
+            data: vec![None; parts],
+            got: 0,
+        })
+    }
+
+    /// Exact payload length of part `seq`.
+    fn part_len(&self, seq: usize) -> usize {
+        MANIFEST_INLINE_MAX.min(self.total_len - seq * MANIFEST_INLINE_MAX)
+    }
+}
+
+/// Serialized JSON length of `v` (the largest `usize` if it cannot be
+/// serialized, which makes every size check fail closed).
+fn serialized_len<T: Serialize + ?Sized>(v: &T) -> usize {
+    serde_json::to_vec(v).map(|j| j.len()).unwrap_or(usize::MAX)
+}
+
+/// R2: the frames carrying `manifest`: one `Frame::Manifest` when its JSON
+/// fits `MANIFEST_INLINE_MAX` (wire v1, byte-identical), otherwise
+/// MANIFEST_BEGIN followed by the JSON cut into ordered MANIFEST_PARTs of
+/// at most `MANIFEST_INLINE_MAX` bytes.
+fn manifest_frames(manifest: &Manifest) -> Vec<Frame> {
+    let json = serde_json::to_vec(manifest).expect("manifest serializes");
+    if json.len() <= MANIFEST_INLINE_MAX {
+        return vec![Frame::Manifest(manifest.clone())];
+    }
+    let mut frames = vec![Frame::ManifestBegin {
+        total_len: json.len() as u32,
+        parts: manifest_parts(json.len()) as u16,
+    }];
+    frames.extend(
+        json.chunks(MANIFEST_INLINE_MAX)
+            .enumerate()
+            .map(|(seq, data)| Frame::ManifestPart {
+                seq: seq as u16,
+                data: data.to_vec(),
+            }),
+    );
+    frames
+}
+
+/// R2(d): cut `entries` into consecutive slices whose `{"files":[...]}`
+/// JSON payload fits `MANIFEST_INLINE_MAX` bytes (an entry too large on
+/// its own travels alone). The length is overestimated by one byte.
+fn split_append(entries: &[crate::manifest::FileEntry]) -> Vec<&[crate::manifest::FileEntry]> {
+    // `{"files":` + `[` + `]}` around the comma-separated entries
+    const WRAP: usize = 12;
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut len = WRAP;
+    for (i, e) in entries.iter().enumerate() {
+        let e_len = serialized_len(e).saturating_add(1); // entry + its comma
+        if i > start && len + e_len > MANIFEST_INLINE_MAX {
+            out.push(&entries[start..i]);
+            start = i;
+            len = WRAP;
+        }
+        len += e_len;
+    }
+    out.push(&entries[start..]);
+    out
 }
 
 pub struct Session {
@@ -247,8 +346,15 @@ pub struct Session {
     resumed: bool,
     /// Capability bits the peer advertised in HELO (0 for old peers).
     peer_caps: u8,
+    /// Capability bits THIS side advertises in HELO. Every live-share
+    /// frame is gated on both `local_caps` and `peer_caps`.
+    local_caps: u8,
     chunks_since_save: u64,
     hashers: std::collections::HashMap<u16, (sha2::Sha256, u64)>,
+    /// R2: multi-part MANIFEST being reassembled (responder only). Never
+    /// snapshotted: an assembly cut by a resume restarts from the peer's
+    /// next MANIFEST_BEGIN.
+    manifest_rx: Option<ManifestRx>,
 }
 
 /// Fresh per-file state for a manifest entry (live-share appends reuse it).
@@ -267,6 +373,7 @@ fn file_state(f: &crate::manifest::FileEntry) -> FileState {
         file_done: false,
         verified: false,
         receipt_sent: false,
+        receipt: None,
         bytes_moved: 0,
         wire_bytes: 0,
         dups: 0,
@@ -530,8 +637,11 @@ impl Session {
         self.build_envelope2(mode)
     }
 
-    /// After HELO on a resumed connection the receiver emits BITMAPs of the
-    /// chunks it still needs.
+    /// After HELO on a resumed connection the receiver announces its state
+    /// (R1): a BITMAP for every file it has not verified — complete ones
+    /// are verified right away — the stored RECEIPT again for every file it
+    /// had already verified, and SessionDone once nothing is left to
+    /// receive.
     pub fn on_resume_handshake(&mut self) -> Vec<Action> {
         if self.role != Role::Responder || !self.resumed {
             return vec![];
@@ -541,23 +651,58 @@ impl Session {
 
     fn emit_missing_bitmaps(&mut self) -> Vec<Action> {
         let mut actions = vec![Action::SaveState];
-        let pending: Vec<(u16, Vec<(u64, u64)>)> = self
+        // R1(a): every file that is neither cancelled, retired nor verified
+        // is announced, complete or not. A complete file that was never
+        // verified lost the DONE that starts its hash with the connection:
+        // verify it now, exactly as if DONE had arrived.
+        let announced: Vec<u16> = self
+            .files
+            .iter()
+            .filter(|f| !f.file_done && self.file_live(f))
+            .map(|f| f.id)
+            .collect();
+        let verify: Vec<u16> = self
             .files
             .iter()
             .filter(|f| {
                 !f.file_done
-                    && f.have_ones
-                        < self
-                            .manifest
-                            .as_ref()
-                            .and_then(|m| m.file(f.id))
-                            .map(|e| e.chunks)
-                            .unwrap_or(0)
+                    && self.file_live(f)
+                    && self
+                        .manifest
+                        .as_ref()
+                        .and_then(|m| m.file(f.id))
+                        .is_some_and(|e| f.have_ones >= e.chunks)
             })
-            .map(|f| (f.id, f.have.to_runs()))
+            .map(|f| f.id)
             .collect();
-        for (file, runs) in pending {
+        for file in announced {
+            let runs = self.file_ref(file).expect("file state").have.to_runs();
             actions.push(self.send(Frame::Bitmap { file, runs }));
+            if verify.contains(&file) {
+                self.file_mut(file).expect("file state").done_claimed = true;
+                actions.extend(self.start_hash(file));
+            }
+        }
+        // R1(c): a verified file has nothing missing, so it gets no BITMAP;
+        // but an initiator that never saw its RECEIPT can never settle. Send
+        // the stored receipt again (once per epoch) so the initiator holds
+        // it whether or not it asks again with DONE.
+        let resends: Vec<(u16, ReceiptMsg)> = self
+            .files
+            .iter()
+            .filter(|f| f.file_done && !f.receipt_sent && self.file_live(f))
+            .filter_map(|f| self.stored_receipt(f.id).map(|r| (f.id, r)))
+            .collect();
+        for (file, msg) in resends {
+            self.file_mut(file).expect("file state").receipt_sent = true;
+            actions.push(self.send(Frame::Receipt(msg)));
+        }
+        if self.phase == Phase::Active && self.all_files_settled_receiver() && !self.live_session()
+        {
+            // every file is verified (or cancelled/retired): the receiver
+            // has nothing left to receive in this epoch
+            self.phase = Phase::Done;
+            actions.push(Action::SessionDone);
         }
         actions
     }
@@ -575,6 +720,12 @@ impl Session {
     /// CAPS_LIVE peer the session stays open after all files settle.
     pub fn set_files_live(&mut self, specs: &[FileSpec], live: bool) -> Result<()> {
         self.ensure_role(Role::Initiator)?;
+        if live && self.local_caps & CAPS_LIVE == 0 {
+            return err(
+                ErrorCode::ProtoMalformed,
+                "live share needs CAPS_LIVE (see set_local_caps)",
+            );
+        }
         let mut manifest = build_manifest(&self.sid, self.epoch, specs, self.chunk_size)?;
         manifest.live = live;
         self.set_manifest(manifest)?;
@@ -593,6 +744,10 @@ impl Session {
 
     pub(crate) fn set_manifest(&mut self, manifest: Manifest) -> Result<()> {
         manifest.validate()?;
+        // R2(c): the wire cap on one serialized manifest
+        if self.role == Role::Initiator && serialized_len(&manifest) > MANIFEST_MAX_BYTES {
+            return err(ErrorCode::PathRejected, "manifest too large");
+        }
         self.files = manifest.files.iter().map(file_state).collect();
         self.manifest = Some(manifest);
         Ok(())
@@ -601,6 +756,23 @@ impl Session {
     // ------------------------------------------------------------------
     // Channel lifecycle
     // ------------------------------------------------------------------
+
+    /// Capability bits this side advertises in HELO (`CAPS_LIVE` |
+    /// `CAPS_APPEND` | `CAPS_SYNC` by default, i.e. live-share features on).
+    /// Glue that does not implement live share (the CLI unless `--live`)
+    /// must pass `0`: live-share frames are then neither sent nor accepted
+    /// (a peer that sends one anyway fails the session closed).
+    /// Must be called before `on_channel_open` (and again after `restore`).
+    pub fn set_local_caps(&mut self, caps: u8) -> Result<()> {
+        if self.phase != Phase::Paired {
+            return err(
+                ErrorCode::ProtoMalformed,
+                "set_local_caps must precede the channel open",
+            );
+        }
+        self.local_caps = caps & (CAPS_LIVE | CAPS_APPEND | CAPS_SYNC);
+        Ok(())
+    }
 
     /// The glue calls this once the DataChannel is open. Emits encrypted
     /// HELO (and, for the initiator, MANIFEST + DONEs for empty files).
@@ -639,7 +811,7 @@ impl Session {
             role: role_byte,
             version: PROTOCOL_VERSION,
             fp,
-            caps: CAPS_LIVE | CAPS_APPEND | CAPS_SYNC,
+            caps: self.local_caps,
         })
     }
 
@@ -647,7 +819,11 @@ impl Session {
         self.manifest_sent = true;
         let manifest = self.manifest.clone().expect("initiator has manifest");
         // record per-file gzip decisions from the manifest policy
-        let mut actions = vec![self.send(Frame::Manifest(manifest)), Action::SaveState];
+        let mut actions: Vec<Action> = manifest_frames(&manifest)
+            .into_iter()
+            .map(|frame| self.send(frame))
+            .collect();
+        actions.push(Action::SaveState);
         // empty files are immediately DONE
         let empty: Vec<u16> = self
             .files
@@ -720,6 +896,21 @@ impl Session {
             };
             return self.on_helo(role, version, fp, caps);
         }
+        // R2: nothing may interleave with a multi-part MANIFEST in progress
+        // (a duplicate HELO from another channel excepted).
+        if self.manifest_rx.is_some()
+            && !matches!(
+                &frame,
+                Frame::Hello { .. } | Frame::ManifestBegin { .. } | Frame::ManifestPart { .. }
+            )
+        {
+            self.manifest_rx = None;
+            self.phase = Phase::Failed;
+            return Ok(self.fail_pair(
+                ErrorCode::ProtoMalformed,
+                "frame received while MANIFEST is incomplete",
+            ));
+        }
         match frame {
             Frame::Hello {
                 role,
@@ -732,6 +923,8 @@ impl Session {
                 self.on_helo(role, version, fp, caps)
             }
             Frame::Manifest(m) => self.on_manifest(m),
+            Frame::ManifestBegin { total_len, parts } => self.on_manifest_begin(total_len, parts),
+            Frame::ManifestPart { seq, data } => self.on_manifest_part(seq, data),
             Frame::ChunkReq { .. } => Ok(vec![]), // push model; BITMAP covers resume
             Frame::Chunk {
                 file,
@@ -778,7 +971,14 @@ impl Session {
         self.phase = Phase::Active;
         let mut actions = vec![Action::SaveState];
         if self.resumed {
-            actions.extend(self.on_resume_handshake());
+            if self.role == Role::Responder {
+                actions.extend(self.on_resume_handshake());
+            } else if self.all_files_settled_initiator() && !self.live_session() {
+                // R1: a restored initiator that already holds every receipt
+                // has nothing left to send or wait for
+                self.phase = Phase::Done;
+                actions.push(Action::SessionDone);
+            }
         }
         Ok(actions)
     }
@@ -846,6 +1046,123 @@ impl Session {
         self.chunk_size = first.chunk_size;
         self.set_manifest(m)?;
         Ok(vec![Action::SaveState])
+    }
+
+    /// R2: MANIFEST_BEGIN opens a multi-part reassembly. Fails closed on
+    /// parameters no sender produces and on a Begin that differs from the
+    /// one being assembled. Ignored: a Begin identical to the one being
+    /// assembled and any Begin once the manifest is installed (the CLI
+    /// broadcasts control frames on every channel).
+    fn on_manifest_begin(&mut self, total_len: u32, parts: u16) -> Result<Vec<Action>> {
+        if self.role != Role::Responder {
+            self.phase = Phase::Failed;
+            return Ok(self.fail_pair(
+                ErrorCode::ProtoMalformed,
+                "initiator must not receive MANIFEST",
+            ));
+        }
+        if self.manifest.is_some() {
+            return Ok(vec![]);
+        }
+        if let Some(rx) = &self.manifest_rx {
+            if rx.total_len == total_len as usize && rx.parts == parts as usize {
+                return Ok(vec![]);
+            }
+            self.manifest_rx = None;
+            self.phase = Phase::Failed;
+            return Ok(self.fail_pair(
+                ErrorCode::ProtoMalformed,
+                "MANIFEST_BEGIN changed while assembling",
+            ));
+        }
+        match ManifestRx::new(total_len as usize, parts as usize) {
+            Some(rx) => {
+                self.manifest_rx = Some(rx);
+                Ok(vec![])
+            }
+            None => {
+                self.phase = Phase::Failed;
+                Ok(self.fail_pair(
+                    ErrorCode::ProtoMalformed,
+                    "MANIFEST_BEGIN parameters invalid",
+                ))
+            }
+        }
+    }
+
+    /// R2: MANIFEST_PART. Parts arrive in order: `seq` must be the next one
+    /// expected; a repeat of an earlier one is ignored when identical and
+    /// fails closed otherwise. The reassembled JSON is installed through
+    /// `on_manifest` only once the last part is in.
+    fn on_manifest_part(&mut self, seq: u16, data: Vec<u8>) -> Result<Vec<Action>> {
+        if self.role != Role::Responder {
+            self.phase = Phase::Failed;
+            return Ok(self.fail_pair(
+                ErrorCode::ProtoMalformed,
+                "initiator must not receive MANIFEST",
+            ));
+        }
+        if self.manifest.is_some() {
+            return Ok(vec![]);
+        }
+        let seq = seq as usize;
+        let outcome: Result<bool> = match self.manifest_rx.as_mut() {
+            None => err(
+                ErrorCode::ProtoMalformed,
+                "MANIFEST_PART without MANIFEST_BEGIN",
+            ),
+            Some(rx) if seq > rx.got => err(
+                ErrorCode::ProtoMalformed,
+                format!("MANIFEST_PART {seq} out of order (expected {})", rx.got),
+            ),
+            Some(rx) if seq < rx.got => match rx.data.get(seq) {
+                Some(Some(prev)) if *prev == data => Ok(false),
+                Some(Some(_)) => err(
+                    ErrorCode::ProtoMalformed,
+                    format!("MANIFEST_PART {seq} repeated with different bytes"),
+                ),
+                _ => err(
+                    ErrorCode::ProtoMalformed,
+                    format!("MANIFEST_PART {seq} unavailable"),
+                ),
+            },
+            Some(rx) if data.len() != rx.part_len(seq) => err(
+                ErrorCode::ProtoMalformed,
+                format!("MANIFEST_PART {seq} length does not match MANIFEST_BEGIN"),
+            ),
+            Some(rx) => {
+                rx.data[seq] = Some(data);
+                rx.got += 1;
+                Ok(rx.got == rx.parts)
+            }
+        };
+        let complete = match outcome {
+            Ok(complete) => complete,
+            Err(e) => {
+                self.manifest_rx = None;
+                self.phase = Phase::Failed;
+                return Ok(self.fail_pair(e.code(), e.msg()));
+            }
+        };
+        if !complete {
+            return Ok(vec![]);
+        }
+        let rx = self.manifest_rx.take().expect("complete assembly");
+        let mut json = Vec::with_capacity(rx.total_len);
+        for part in rx.data {
+            json.extend_from_slice(&part.expect("every part received"));
+        }
+        let m: Manifest = match serde_json::from_slice(&json) {
+            Ok(m) => m,
+            Err(e) => {
+                self.phase = Phase::Failed;
+                return Ok(self.fail_pair(
+                    ErrorCode::ProtoMalformed,
+                    &format!("bad MANIFEST JSON: {e}"),
+                ));
+            }
+        };
+        self.on_manifest(m)
     }
 
     fn on_chunk(
@@ -948,10 +1265,20 @@ impl Session {
         if self.retired.contains(&file) {
             return Ok(vec![]);
         }
-        let f = self.file_mut(file).expect("file state");
-        if f.file_done {
-            return Ok(vec![]);
+        if self.file_mut(file).expect("file state").file_done {
+            // R1(c): resumed with the file already verified and the
+            // initiator asking (DONE) for a receipt it never saw: send it
+            // again. Snapshots without a stored receipt have nothing to
+            // send. Outside a resume this stays a no-op.
+            if !self.resumed {
+                return Ok(vec![]);
+            }
+            return Ok(match self.stored_receipt(file) {
+                Some(msg) => vec![self.send(Frame::Receipt(msg))],
+                None => vec![],
+            });
         }
+        let f = self.file_mut(file).expect("file state");
         let full = f.have_ones >= entry.chunks;
         f.done_claimed = true;
         if full || entry.chunks == 0 {
@@ -1029,7 +1356,11 @@ impl Session {
             mac,
         };
         let receipt = Receipt::from_msg(&msg, &sid_hex, &pake1, &pake2, &macpf);
-        self.file_mut(file).expect("file state").receipt_sent = true;
+        {
+            let f = self.file_mut(file).expect("file state");
+            f.receipt_sent = true;
+            f.receipt = Some(msg.clone());
+        }
         let mut actions = vec![
             Action::FileDone {
                 file,
@@ -1096,7 +1427,7 @@ impl Session {
         };
         // any acked chunk beyond what we sent this epoch is pre-resume progress
         self.resumed = true;
-        Ok(vec![
+        let mut actions = vec![
             Action::Progress {
                 file,
                 done: acked_count.min(entry.chunks) * entry.chunk_size as u64,
@@ -1105,7 +1436,42 @@ impl Session {
                 resumed: true,
             },
             Action::SaveState,
-        ])
+        ];
+        // R1(b): the receiver holds every chunk but we hold no receipt for
+        // the file — its DONE, or the RECEIPT that DONE triggered, was lost
+        // with the connection. Ask for the receipt again.
+        let ask_receipt = {
+            let f = self.file_mut(file).expect("file state");
+            if f.acked.count_ones() >= entry.chunks && !f.done_sent && !f.file_done {
+                f.done_sent = true;
+                true
+            } else {
+                false
+            }
+        };
+        if ask_receipt {
+            actions.push(self.send(Frame::Done { file }));
+        }
+        Ok(actions)
+    }
+
+    /// R1: the stored RECEIPT for an already verified file, re-stamped for
+    /// the current epoch. The wire MAC is session-live (K_receipt differs
+    /// per pairing), so it is computed again; the receipt itself — hash,
+    /// size, timestamp and therefore the exported `macpf` — is unchanged.
+    /// `None` when this side produced no receipt for the file (initiator,
+    /// or a snapshot written before receipts were persisted).
+    fn stored_receipt(&self, file: u16) -> Option<ReceiptMsg> {
+        let stored = self.file_ref(file)?.receipt.clone()?;
+        let k_receipt = self.k_receipt.as_ref().expect("keys");
+        let mac = crate::receipt::receipt_mac(
+            k_receipt,
+            stored.file,
+            &stored.sha256,
+            stored.bytes,
+            stored.ts,
+        );
+        Some(ReceiptMsg { mac, ..stored })
     }
 
     // ------------------------------------------------------------------
@@ -1316,6 +1682,11 @@ impl Session {
             &macpf,
         );
         let f = self.file_mut(r.file).expect("file state");
+        if f.file_done {
+            // R1(d): a repeat of a receipt already held (re-sent after a
+            // resume, or re-delivered on another channel) changes nothing
+            return Ok(vec![]);
+        }
         f.file_done = true;
         f.verified = verified;
         let mut actions = vec![
@@ -1479,7 +1850,9 @@ impl Session {
     /// settled file: the initiator marked the manifest live and the peer
     /// advertised CAPS_LIVE. Old peers collapse this to false.
     fn live_session(&self) -> bool {
-        self.manifest.as_ref().is_some_and(|m| m.live) && self.peer_caps & CAPS_LIVE != 0
+        self.manifest.as_ref().is_some_and(|m| m.live)
+            && self.peer_caps & CAPS_LIVE != 0
+            && self.local_caps & CAPS_LIVE != 0
     }
 
     /// Leave a live share cleanly: sends BYE, ends the session.
@@ -1515,8 +1888,11 @@ impl Session {
                 "append_files: session not active",
             );
         }
-        if self.peer_caps & CAPS_APPEND == 0 {
-            return err(ErrorCode::ProtoMalformed, "peer lacks append capability");
+        if self.peer_caps & CAPS_APPEND == 0 || self.local_caps & CAPS_APPEND == 0 {
+            return err(
+                ErrorCode::ProtoMalformed,
+                "append not enabled between these peers",
+            );
         }
         if specs.is_empty() {
             return err(ErrorCode::PathRejected, "append_files: no files");
@@ -1583,8 +1959,18 @@ impl Session {
             .saturating_add(entries.iter().map(|e| e.size).sum::<u64>());
         extended.files.extend(entries.iter().cloned());
         extended.validate()?;
+        // R2: the extended manifest must stay within the wire cap
+        if serialized_len(&extended) > MANIFEST_MAX_BYTES {
+            return err(ErrorCode::PathRejected, "manifest too large");
+        }
         // Empty appended files are immediately DONE, like at session start.
-        let mut actions = vec![self.send(Frame::Append(entries.clone()))];
+        // R2(d): the entries travel in consecutive APPEND frames that each
+        // fit the transport; the receiver validates and applies every
+        // frame on its own (ids continue from its manifest length).
+        let mut actions = Vec::new();
+        for batch in split_append(&entries) {
+            actions.push(self.send(Frame::Append(batch.to_vec())));
+        }
         for e in &entries {
             self.files.push(file_state(e));
             if e.chunks == 0 {
@@ -1626,11 +2012,11 @@ impl Session {
                 "APPEND outside an active session",
             ));
         }
-        if self.peer_caps & CAPS_APPEND == 0 {
+        if self.peer_caps & CAPS_APPEND == 0 || self.local_caps & CAPS_APPEND == 0 {
             self.phase = Phase::Failed;
             return Ok(self.fail_pair(
                 ErrorCode::ProtoMalformed,
-                "APPEND from peer without capability",
+                "APPEND not enabled between these peers",
             ));
         }
         let Some(m) = self.manifest.as_ref() else {
@@ -1723,7 +2109,8 @@ impl Session {
         if self.phase != Phase::Active {
             return err(ErrorCode::ProtoMalformed, "remove_file: session not active");
         }
-        if self.peer_caps & CAPS_SYNC == 0 || self.peer_caps & CAPS_APPEND == 0 {
+        let want = CAPS_SYNC | CAPS_APPEND;
+        if (self.peer_caps & want) != want || (self.local_caps & want) != want {
             return err(ErrorCode::ProtoMalformed, "peer lacks sync capability");
         }
         if self.manifest.as_ref().and_then(|m| m.file(file)).is_none() {
@@ -1760,11 +2147,11 @@ impl Session {
                 "REMOVE outside an active session",
             ));
         }
-        if self.peer_caps & CAPS_SYNC == 0 {
+        if self.peer_caps & CAPS_SYNC == 0 || self.local_caps & CAPS_SYNC == 0 {
             self.phase = Phase::Failed;
             return Ok(self.fail_pair(
                 ErrorCode::ProtoMalformed,
-                "REMOVE from peer without capability",
+                "REMOVE not enabled between these peers",
             ));
         }
         if self.manifest.as_ref().and_then(|m| m.file(file)).is_none() {
@@ -1812,6 +2199,18 @@ impl Session {
         let counter = self.tx_counter;
         let mut plain = Vec::new();
         frame.encode(&mut plain, counter);
+        // W4: a control frame above the SCTP message limit can never reach
+        // the peer; fail the session instead of letting the transport drop
+        // it silently.
+        if frame.kind() != FrameType::Chunk && plain.len() + 16 > MAX_CONTROL_FRAME {
+            return err(
+                ErrorCode::ProtoMalformed,
+                format!(
+                    "control frame 0x{:02X} exceeds {MAX_CONTROL_FRAME} bytes",
+                    frame.kind() as u8
+                ),
+            );
+        }
         let mut header = [0u8; 12];
         header.copy_from_slice(&plain[..12]);
         let key = self.k_tx.as_ref().expect("keys derived");
@@ -1834,10 +2233,7 @@ impl Session {
     fn send(&mut self, frame: Frame) -> Action {
         match self.encrypt_frame(&frame) {
             Ok(wire) => Action::Send(wire),
-            Err(e) => Action::Fail {
-                code: e.code(),
-                msg: e.msg().to_string(),
-            },
+            Err(e) => self.fail_action(e.code(), e.msg()),
         }
     }
 
@@ -1905,8 +2301,10 @@ impl Session {
             retired: BTreeSet::new(),
             resumed: false,
             peer_caps: 0,
+            local_caps: CAPS_LIVE | CAPS_APPEND | CAPS_SYNC,
             chunks_since_save: 0,
             hashers: Default::default(),
+            manifest_rx: None,
         })
     }
 
@@ -2044,6 +2442,7 @@ impl Session {
         self.helo_received = false;
         self.chunks_since_save = 0;
         self.hashers.clear();
+        self.manifest_rx = None;
         // sender: this epoch re-sends anything not acked; coverage is
         // recomputed from the receiver-confirmed bitmap only
         for f in &mut self.files {
@@ -2060,6 +2459,9 @@ impl Session {
             }
             f.done_sent = f.file_done;
             f.done_claimed = f.done_claimed || f.file_done;
+            // nothing was sent in this epoch yet: verified files re-send
+            // their receipt once at the resume handshake (R1)
+            f.receipt_sent = false;
         }
     }
 
@@ -2097,6 +2499,7 @@ impl Session {
                     wire_bytes: f.wire_bytes,
                     dups: f.dups,
                     gzip: f.gzip,
+                    receipt: f.receipt.clone(),
                 })
                 .collect(),
             paused: self.paused.iter().copied().collect(),
@@ -2155,13 +2558,20 @@ impl Session {
             retired: snap.retired.into_iter().collect(),
             resumed: snap.resumed,
             peer_caps: 0,
+            local_caps: CAPS_LIVE | CAPS_APPEND | CAPS_SYNC,
             chunks_since_save: 0,
             hashers: Default::default(),
+            manifest_rx: None,
         };
         if let Some(m) = &snap.manifest {
             m.validate()?;
             let manifest = m.clone();
-            s.set_manifest(manifest).expect("validated");
+            s.set_manifest(manifest).map_err(|e| {
+                Error::new(
+                    ErrorCode::StorageFailed,
+                    format!("bad snapshot: {}", e.msg()),
+                )
+            })?;
         }
         for fs in snap.files {
             if let Some(f) = s.files.iter_mut().find(|f| f.id == fs.id) {
@@ -2191,6 +2601,7 @@ impl Session {
                 f.wire_bytes = fs.wire_bytes;
                 f.dups = fs.dups;
                 f.gzip = fs.gzip;
+                f.receipt = fs.receipt;
                 f.have_ones = f.have.count_ones();
                 f.covered_ones = 0;
                 f.cursor = 0;
@@ -2323,6 +2734,11 @@ impl Session {
             .find(|f| f.id == file)
             .map(|f| f.file_done)
             .unwrap_or(false)
+    }
+
+    /// Neither cancelled nor retired (M4): still part of the transfer.
+    fn file_live(&self, f: &FileState) -> bool {
+        !self.cancelled.contains(&f.id) && !self.retired.contains(&f.id)
     }
 
     fn file_mut(&mut self, id: u16) -> Option<&mut FileState> {

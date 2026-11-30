@@ -55,8 +55,10 @@ Negotiation (zero breakage):
   settle, accept BYE, and exchange TEXT after settlement.
 - The initiator writes its intent into the manifest as `"live": bool`
   (serde default `false`, old receivers ignore it). Effective policy on
-  both sides: `manifest.live && peer_caps & CAPS_LIVE`. A new-new pair
-  goes live; any old peer collapses to today's auto-close, symmetrically.
+  both sides: `manifest.live && peer_caps & CAPS_LIVE && local_caps &
+  CAPS_LIVE` — a peer that does not advertise the capability (the CLI
+  without `--live`) collapses the session to today's auto-close,
+  symmetrically.
 
 Wire:
 
@@ -73,7 +75,9 @@ Core changes:
 - Local `cancel(FILE_ALL)` and peer `CANCEL(FILE_ALL)` still end the
   session: cancelling everything is intent to leave.
 - Resume: `live` is derived from the snapshot's manifest, so a re-paired
-  live session stays live. No snapshot schema change.
+  live session stays live — provided both peers re-advertise `CAPS_LIVE`
+  in the resumed HELO (the web always does; the CLI only with `--live`).
+  No snapshot schema change.
 
 Wrapper changes:
 

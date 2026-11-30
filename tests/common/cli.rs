@@ -1,10 +1,11 @@
 //! Multi-process CLI e2e harness: wires `filejaunt send` and
 //! `filejaunt receive` through pipes exactly like a human would (blobs +
-//! passphrase out-of-band), draining both stdouts continuously.
+//! passphrase out-of-band), draining both stdouts continuously and
+//! capturing both stderrs.
 
 #![allow(dead_code)]
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
@@ -43,8 +44,20 @@ impl RunResult {
     }
 }
 
+/// How the receiver handles the consent prompt. `None` (the default) passes
+/// `--yes`; with anything else `--yes` is left out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Consent {
+    /// stdin stays a pipe: a non-interactive run cannot answer, so the
+    /// receiver must refuse to write.
+    Refuse,
+    /// stdin is a pseudo-terminal and `line` is typed once the prompt
+    /// shows up (the interactive path, end to end).
+    Answer(String),
+}
+
 struct Shared {
-    rx_stdin: Mutex<Option<ChildStdin>>,
+    rx_stdin: Mutex<Option<Box<dyn Write + Send>>>,
     tx_stdin: Mutex<Option<ChildStdin>>,
 }
 
@@ -56,14 +69,18 @@ impl Shared {
     }
 
     fn write_to(&self, which: bool, line: &str) {
-        let mut guard = if which {
-            self.rx_stdin.lock().unwrap()
+        if which {
+            let mut guard = self.rx_stdin.lock().unwrap();
+            if let Some(stdin) = guard.as_mut() {
+                let _ = writeln!(stdin, "{line}");
+                let _ = stdin.flush();
+            }
         } else {
-            self.tx_stdin.lock().unwrap()
-        };
-        if let Some(stdin) = guard.as_mut() {
-            let _ = writeln!(stdin, "{line}");
-            let _ = stdin.flush();
+            let mut guard = self.tx_stdin.lock().unwrap();
+            if let Some(stdin) = guard.as_mut() {
+                let _ = writeln!(stdin, "{line}");
+                let _ = stdin.flush();
+            }
         }
     }
 }
@@ -91,6 +108,8 @@ pub struct PairOpts {
     pub receiver_cmd: Option<Vec<String>>,
     /// Passphrase written to the SENDER stdin up-front (resume --send).
     pub sender_passphrase: Option<String>,
+    /// Receiver consent handling (default: `--yes`).
+    pub receiver_consent: Option<Consent>,
 }
 
 pub struct PairOutcome {
@@ -98,6 +117,44 @@ pub struct PairOutcome {
     pub receiver: RunResult,
     pub passphrase: String,
     pub sid: String,
+}
+
+/// Child side: nothing to do (the harness pipes stdin).
+#[cfg(unix)]
+#[allow(dead_code)]
+fn take_controlling_terminal() -> std::io::Result<()> {
+    Ok(())
+}
+
+/// Read a child's stderr to EOF into a String. With `answer`, the line is
+/// typed into the receiver's terminal as soon as a consent prompt shows up
+/// (the prompt has no trailing newline, so bytes are watched, not lines).
+fn spawn_err_reader(
+    stderr: std::process::ChildStderr,
+    shared: Option<Arc<Shared>>,
+    answer: Option<String>,
+) -> thread::JoinHandle<String> {
+    thread::spawn(move || {
+        let mut text = String::new();
+        let mut buf = [0u8; 4096];
+        let mut stderr = stderr;
+        let mut answered = false;
+        loop {
+            let n = stderr.read(&mut buf).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            text.push_str(&String::from_utf8_lossy(&buf[..n]));
+            if let (Some(shared), Some(line)) = (&shared, &answer)
+                && !answered
+                && text.contains("[y/N]")
+            {
+                answered = true;
+                shared.write_to(true, line);
+            }
+        }
+        text
+    })
 }
 
 pub fn run_transfer(paths: &[&str], out_dir: &str, opts: PairOpts) -> PairOutcome {
@@ -117,7 +174,9 @@ pub fn run_transfer(paths: &[&str], out_dir: &str, opts: PairOpts) -> PairOutcom
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+
     let mut receiver_cmd = Command::new(bin_path());
+    let mut answer: Option<String> = None;
     if let Some(cmd) = &opts.receiver_cmd {
         receiver_cmd.args(cmd);
     } else {
@@ -125,30 +184,48 @@ pub fn run_transfer(paths: &[&str], out_dir: &str, opts: PairOpts) -> PairOutcom
             .arg("receive")
             .arg("--out")
             .arg(out_dir)
-            .arg("--json")
-            .arg("--yes")
+            .arg("--json");
+        // never skipped silently: `receiver_consent` decides how the
+        // prompt is handled
+        if opts.receiver_consent.is_none() {
+            receiver_cmd.arg("--yes");
+        }
+        receiver_cmd
             .arg("--stun")
             .arg("none")
             .args(&opts.receiver_args);
     }
-    receiver_cmd
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    // the consent answer is typed into the receiver's stdin pipe once the
+    // prompt shows up on stderr (blob-1 and the passphrase lines came first)
+    if let Some(Consent::Answer(line)) = &opts.receiver_consent {
+        answer = Some(line.clone());
+    }
+    receiver_cmd.stdin(Stdio::piped());
+    receiver_cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
     let mut sender = sender_cmd.spawn().expect("spawn sender");
-    if let Some(pass) = &opts.sender_passphrase {
-        use std::io::Write;
-        if let Some(stdin) = sender.stdin.as_mut() {
-            let _ = writeln!(stdin, "{pass}");
-            let _ = stdin.flush();
-        }
+    if let Some(pass) = &opts.sender_passphrase
+        && let Some(stdin) = sender.stdin.as_mut()
+    {
+        let _ = writeln!(stdin, "{pass}");
+        let _ = stdin.flush();
     }
     let mut receiver = receiver_cmd.spawn().expect("spawn receiver");
     let shared = Arc::new(Shared {
-        rx_stdin: Mutex::new(receiver.stdin.take()),
+        rx_stdin: Mutex::new(
+            receiver
+                .stdin
+                .take()
+                .map(|s| Box::new(s) as Box<dyn Write + Send>),
+        ),
         tx_stdin: Mutex::new(sender.stdin.take()),
     });
+    let tx_err = spawn_err_reader(sender.stderr.take().expect("sender stderr"), None, None);
+    let rx_err = spawn_err_reader(
+        receiver.stderr.take().expect("receiver stderr"),
+        answer.as_ref().map(|_| shared.clone()),
+        answer,
+    );
 
     type LineChan = (mpsc::SyncSender<(bool, String)>, Receiver<(bool, String)>);
     let (line_tx, line_rx): LineChan = mpsc::sync_channel(4096);
@@ -169,8 +246,6 @@ pub fn run_transfer(paths: &[&str], out_dir: &str, opts: PairOpts) -> PairOutcom
     spawn_reader(&mut receiver, true, true);
     spawn_reader(&mut sender, false, false);
 
-    let mut sender_lines: Vec<String> = vec![];
-    let mut receiver_lines: Vec<String> = vec![];
     let mut passphrase = String::new();
     let mut sid = String::new();
     let kill_at = opts.kill_receiver_at;
@@ -186,6 +261,8 @@ pub fn run_transfer(paths: &[&str], out_dir: &str, opts: PairOpts) -> PairOutcom
     // single routing loop
     let shared_router = shared.clone();
     let router = thread::spawn(move || {
+        let mut sender_lines: Vec<String> = vec![];
+        let mut receiver_lines: Vec<String> = vec![];
         while let Ok((is_receiver, line)) = line_rx.recv() {
             let parsed = serde_json::from_str::<serde_json::Value>(&line).ok();
             let ty = parsed
@@ -269,6 +346,11 @@ pub fn run_transfer(paths: &[&str], out_dir: &str, opts: PairOpts) -> PairOutcom
                             .clone()
                             .unwrap_or_else(|| passphrase.clone());
                         shared_router.write_to(true, &pass);
+                        if matches!(&opts.receiver_consent, Some(Consent::Refuse)) {
+                            // nobody will answer the consent prompt: EOF the
+                            // receiver's stdin so it refuses instead of waiting
+                            shared_router.rx_stdin.lock().unwrap().take();
+                        }
                     }
                     "blob3" => shared_router.write_to(true, &line),
                     _ => {}
@@ -322,16 +404,19 @@ pub fn run_transfer(paths: &[&str], out_dir: &str, opts: PairOpts) -> PairOutcom
     if std::env::var("FJ_E2E_DEBUG").is_ok() {
         eprintln!("[e2e] router joined, returning");
     }
+    // stderr readers end at EOF, i.e. once their child is gone
+    let s_err = tx_err.join().unwrap_or_default();
+    let r_err = rx_err.join().unwrap_or_default();
     PairOutcome {
         sender: RunResult {
             code: Some(scode),
             stdout: sender_lines,
-            stderr: String::new(),
+            stderr: s_err,
         },
         receiver: RunResult {
             code: Some(rcode),
             stdout: receiver_lines,
-            stderr: String::new(),
+            stderr: r_err,
         },
         passphrase,
         sid,
@@ -342,14 +427,10 @@ pub fn run_transfer(paths: &[&str], out_dir: &str, opts: PairOpts) -> PairOutcom
 /// stderr; tests that need stderr assertions spawn their own processes.
 #[cfg(target_os = "linux")]
 unsafe fn libc_kill(pid: i32, sig: i32) {
-    // direct syscall via std (no libc dependency in the test package)
-    let r = std::process::Command::new("kill")
-        .args([
-            "-9".to_string().replace('9', &sig.to_string()),
-            pid.to_string(),
-        ])
-        .status();
-    let _ = r;
+    // SAFETY: signals the pid this test spawned
+    unsafe {
+        libc::kill(pid, sig);
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -374,7 +455,6 @@ pub fn sha256_file(path: &str) -> String {
     let mut f = std::fs::File::open(path).unwrap();
     let mut h = sha2::Sha256::new();
     let mut buf = vec![0u8; 1 << 20];
-    use std::io::Read;
     loop {
         let n = f.read(&mut buf).unwrap();
         if n == 0 {
