@@ -87,15 +87,21 @@ A secure context is required (HTTPS, or `localhost`). WebRTC and
 | `restart()` | Re-pair the same session with a new receiver (same passphrase). |
 | `sendText(text)` | Send one text message; resolves `false` if not connected. |
 | `togglePause(id)`, `cancel(id)` | Per-file queue control (sender). |
-| `setDir(handle)` | Receive into a `FileSystemDirectoryHandle`. The host must provide `events.confirmReceive`: collisions and hidden entries need explicit consent, and without the hook nothing is written (the session fails). |
+| `setDir(handle)` | Receive into a `FileSystemDirectoryHandle`. The host must provide `events.confirmReceive`: collisions and hidden entries need explicit consent, and without the hook nothing is written (the session fails). Bytes are staged as `<name>.fjpart` and renamed to the final name only after the hash verifies. |
 | `diagnose(stunUrls)` | STUN probe; also reported via the `doctor` event. |
 | `pathInfo()` | `{ kind, text, detail }` for the current link. |
-| `destroy()` | Close the transport and timers and drop this tab's private-storage session data. |
+| `destroy()` | Close the transport and timers, drop this tab's private-storage session data, and wipe the in-memory passphrase, code and hook state. |
 | `hook` | Live debug state (`state`, `files`, `sid`, `receipts`, ...). |
 
 `SendOptions`: `words` (4–12), `privatePairing` (4-paste mode, no clear SDP),
 `channels` (1 or 4), `gzip` (`'auto' | 'on' | 'off'`), `ice` (override
 `getIce` for one session).
+
+`JauntOptions.connectTimeoutMs` (default 60 s): how long the session may
+stay in `paired` without an open data channel before it fails with
+`connection timed out — same network or TURN needed`. The first channel
+open cancels it. Pass `0` to disable (not recommended: symmetric NAT and
+blocked UDP are common).
 
 ## Events
 
@@ -109,12 +115,28 @@ A secure context is required (HTTPS, or `localhost`). WebRTC and
 | `pairingCode` | The one-line `fj-<room8>-<words>` code (relay sender). |
 | `checksum` | `"XXXX XXXX"` verification checksum (relay pairing, both sides). |
 | `files` | `FileView[]`: name, size, progress, wire bytes, verified, paused. |
-| `confirmReceive` | Folder receive consent: `{ files, totalBytes, collisions, hidden }` → `Promise<boolean>`, called before the first byte is written. `false` (or a missing hook) fails the session and writes nothing. |
+| `confirmReceive` | Folder receive consent: `{ files, totalBytes, collisions, hidden }` → `Promise<boolean>`, called before the first byte is written (once for the manifest, again per appended batch; targets this session already wrote are not asked about again). `false` (or a missing hook) fails the session and writes nothing. The receiver's HELO is held until the answer, so the sender does not stream before consent. |
 | `text` | A text message received from the peer. |
 | `path` | Connection path info, updated about once a second. |
-| `download` | A verified file is ready as a `Blob`. |
+| `download` | A verified file is ready as a `Blob`. The event carries the name only — no id or path. Hosts that file the blob themselves must consume downloads in the order the `files` events report verification; with two files of the same name, guessing by name can swap them. |
 | `doctor` | NAT probe result. |
 | `reset` | A new session started; clear per-session views. |
+
+## Host contract for receiving
+
+Two ways to land files on disk:
+
+- `setDir(handle)` lets the library write: `.fjpart` staging, consent for
+  collisions and hidden entries, rename after the hash verifies. Use it
+  unless you need per-file control.
+- Receive into the browser's private storage and file `download` blobs
+  yourself (what filejaunt.com's pad does). Then you own the equivalent
+  guarantees: ask before overwriting, list hidden entries, and never write
+  a blob you cannot tie to an entry (see the `download` note above).
+
+The engine keeps per-receiver flow control: above ~4 MiB of frames queued
+for its own processing it asks the sender to pause, and to resume below
+~1 MiB. Nothing to configure.
 
 ## Build
 

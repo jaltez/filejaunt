@@ -48,7 +48,8 @@ echo "==> sha256"
 DEST=../filejaunt.com/app
 if mkdir -p "$DEST" 2>/dev/null; then
   cp "$DIST/fj.js" "$DEST/fj.js"
-  cp "$DIST/fj.js.sha256" "$DIST/filejaunt.html.sha256" "$DEST/"
+  # the site ships the library only; filejaunt.html stays a core-repo example
+  cp "$DIST/fj.js.sha256" "$DEST/"
   (cd "$DEST" && sha256sum fj.js > sha256.txt)
   echo "==> published to $DEST"
 else

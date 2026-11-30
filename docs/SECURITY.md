@@ -11,12 +11,17 @@ Based on §4 of `SEED.md`. Guarantees and non-guarantees, no marketing.
 | Attacker retransmitting blobs | Sees ciphertext only; does not know K_root (CDH) |
 | Web server hosting the app | The reference artifact is one self-contained file with sha256 sidecars (`dist/filejaunt.html.sha256`, `dist/fj.js.sha256`) and no update channel; the first line of each built artifact names the version and commit it was built from. The hosted instance (filejaunt.com) is a separate deployment with its own headers/CDN — see its own repository |
 | TURN relay (opt-in) | Second AES-GCM layer per chunk; the relay sees DTLS but the app does not depend on that negotiation |
+| The pairing relay (signaling) | Sees the room id (8 hex), the pairing blobs, sizes, timing and the connecting IPs — never the passphrase, keys or a file. With `privatePairing` (the web default for one-line pairing) the blobs are ciphertext; the default two-paste mode carries the offer SDP in clear inside blob-1 (ICE credentials, DTLS fingerprint, candidates). Substitution is detected by the HELO fingerprint and the on-screen checksum |
 | The other endpoint | Per-file receipt: SHA-256 + HMAC (K_receipt live, K_pf offline) verifiable with the passphrase |
 
 Crypto in use (nothing home-made): SPAKE2 (Ed25519 group, `spake2` crate),
-HKDF-SHA256, HMAC-SHA256, AES-256-GCM, Argon2id (relay room derivation —
-memory-hard KDF so a leaked room id cannot be brute-forced offline),
-constant-time comparisons (`subtle`), zeroization of keys/passphrases.
+HKDF-SHA256, HMAC-SHA256, AES-256-GCM, Argon2id (relay room derivation and
+the passphrase-bound receipt MAC: a memory-hard KDF, so a leaked room id or
+receipt is a slowed-down offline verifier, not a cheap one — generated
+passphrases are far beyond reach, typed ones may not be),
+constant-time comparisons (`subtle`), zeroization of keys/passphrases. The
+session id comes from `rand::random()` (ThreadRng, a CSPRNG seeded from the
+OS; `getrandom`'s `wasm_js` backend in the browser).
 
 Version skew: relay pairing requires both parties on the same major version
 (room derivation changed from SHA-256 to Argon2id in 2026-11; mixed-version
@@ -25,7 +30,13 @@ pairing happens).
 
 ## Not guaranteed
 
-- **Anonymity**: the direct peer sees your IP and traffic/size patterns.
+- **Anonymity**: the direct peer sees your IP and traffic/size patterns;
+  so does the pairing relay, and in one room it can link the two addresses
+  it carries (including across resumes, which reuse the room).
+- **Passphrase strength**: with relay pairing the room id is a
+  memory-hard but offline-verifiable function of the passphrase and is 32
+  bits wide; a typed human passphrase can be recovered with a dictionary
+  and enough memory-hard work. Use the generated words.
 - **Endpoint integrity**: malware on either machine.
 - **Availability**: symmetric NAT / blocked UDP → no connection without
   TURN; `filejaunt doctor` diagnoses it.
@@ -47,10 +58,15 @@ pairing happens).
 ## Operational limits
 
 - PAKE online: 3 failed attempts per sid in receiver memory
-  (`SEC_ATTEMPT_LIMIT`) plus 30 failures per instance per hour across all
-  sids (bounds a peer that rotates sids). In the CLI the limit is per
-  process (each run is one attempt); in the web the limiter lives in the
-  tab's `FjCore` instance and counts HELO/SDP/PAKE failures alike.
+  (`SEC_ATTEMPT_LIMIT`, entries expire with the global window) plus 30
+  failures per instance per hour across all sids (bounds a peer that
+  rotates sids). The limiter counts failures this side detects (HELO
+  fingerprint, envelope decryption, PAKE); an ERROR frame from the peer is
+  surfaced as `PEER_CANCEL` and never spends the budget. In the CLI the
+  limit is per process (each run is one attempt); in the web the limiter
+  lives in the tab's `FjCore` instance. Note that in two-paste mode a wrong
+  passphrase is detected by the initiator, not the waiting receiver, and
+  every such attempt is an online interaction with that peer.
 - Receipts: the passphrase-bound `macpf` derives through Argon2id
   (memory-hard), so a leaked receipt file is not a fast offline verifier;
   receipts minted before this change still verify (legacy derivation only
@@ -59,15 +75,18 @@ pairing happens).
   lie); duplicate output paths are detected case- and
   normalization-insensitively, so `A.txt`/`a.txt` cannot silently overwrite
   on Windows/macOS.
-- Relay: room ids are never logged; a joined socket must send something
-  (the answer to the 30 s ping) at least every 90 s; each socket has a
-  64-message / 512 KiB app-message budget; SIGTERM drains gracefully.
+- Relay: room ids are never logged (refused sockets are logged as a /24 or
+  /48 bucket, never the exact address); a joined socket must answer the
+  30 s ping within 90 s; each socket has a 64-message / 512 KiB app-message
+  budget; room ids are exactly 8 lowercase hex; SIGTERM sends every peer a
+  Close frame and waits up to 5 s for the reply.
 - CLI receiver: SIGINT aborts the consent prompt at once; snapshots and
   receipts are written with mode 0600.
 - Manifests strictly validated (traversal-proof names/paths,
   `PATH_REJECTED` + abort). The glue never writes outside the outdir.
-- Session snapshots contain NO key material; keys are re-derived from the
-  passphrase on every reconnect (epoch+1 ⇒ fresh nonces).
+- Session snapshots contain NO key material (not even locally chosen
+  pauses are keys); keys are re-derived from the passphrase on every
+  reconnect (any newer epoch ⇒ fresh nonces).
 - Restrictive CSP in the web app; zero fetch/XHR; hashed single file.
 
 - Relay `FJ_TRUSTED_PROXIES` (default `0`: `X-Forwarded-For` is ignored,
@@ -87,15 +106,23 @@ pairing happens).
 - Receiver consent: the CLI prints the file list (count, total size, hidden
   and colliding entries, free-space warning) and writes nothing until the
   user answers `y` (or `--yes` was given); the web library requires a host
-  `confirmReceive` hook before writing into a picked folder. Bytes go to
-  `<name>.fjpart` and are renamed to the final name only after the final
-  hash verifies.
+  `confirmReceive` hook before writing into a picked folder, and holds the
+  receiver's HELO until the host answered, so the sender does not stream
+  before consent. Folder-mode bytes go to `<name>.fjpart` and the final
+  name is taken only after the final hash verifies (a one-rename `move()`
+  where the browser supports it); nothing unverified ever carries the
+  final name.  `.fjpart` is a reserved name suffix.
 - Live share is opt-in: APPEND/REMOVE/BYE are gated on BOTH peers
   advertising the capability in HELO, and the CLI advertises it only with
   `--live`.
-- Resume: the receiver announces every unverified file, verifies complete
-  ones, and re-sends receipts for files it already verified; a sender that
-  already holds every receipt settles right after the handshake.
+- Resume: the receiver announces every unverified file (split over several
+  BITMAP frames when the runs are many), verifies complete ones, and
+  re-sends receipts for files it already verified; a sender that already
+  holds every receipt settles right after the handshake. The responder
+  accepts any epoch newer than its saved one, so a sender that restarted
+  twice while the receiver was away still resumes. Receiver data that is
+  never resumed is swept after 30 days (completed sessions after the
+  shorter retention).
 
 ## Reporting policy
 
@@ -123,10 +150,20 @@ Releases are not signed yet; signed releases (minisign) are planned.
   the player.
 - The vectors in `tests/vectors/protocol.json` use a FIXED passphrase, sid
   and SPAKE2 secret, test-only (documented in the JSON itself): useless for
-  attacking real sessions (a real sid is OsRng, keys are ephemeral).
+  attacking real sessions (a real sid is CSPRNG output, keys are
+  ephemeral).
 - Web v1: one receiver per tab (multi-receiver fan-out is CLI-only); resume
   requires the same storage backend (OPFS) and same tab/profile — a
   snapshot does not resume against a manually picked FSA directory.
+- Web transport: entering `paired` without an open data channel for 60 s
+  fails the session with a clear message (the symmetric-NAT / blocked-UDP
+  case no longer hangs); the receiver asks the sender to pause above ~4 MiB
+  of frames queued for its own processing and to resume below ~1 MiB.
+- Web host contract: `events.download(name, blob)` carries no id or path.
+  Hosts that file the blob themselves must consume downloads in the order
+  the `files` events report verification (the library emits them in that
+  order); the pad does this with the entry ids. The reference app writes
+  through `setDir` instead and never sees the question.
 
 ## Reproducible build checklist
 
