@@ -222,6 +222,10 @@ fn sha256_reader(r: &mut impl Read) -> std::io::Result<String> {
 
 fn collect_files(paths: &[PathBuf]) -> std::io::Result<Vec<(PathBuf, String, String)>> {
     let mut out = Vec::new();
+    /// `rel_dir` is the receiver-side directory of `p`; a directory adds its
+    /// own name, so `send DIR` lands under `DIR/` (the same shape a browser
+    /// folder pick produces via webkitRelativePath) and a plain file lands at
+    /// the output root.
     fn walk(
         p: &Path,
         rel_dir: &str,
@@ -229,22 +233,24 @@ fn collect_files(paths: &[PathBuf]) -> std::io::Result<Vec<(PathBuf, String, Str
     ) -> std::io::Result<()> {
         let meta = std::fs::symlink_metadata(p)?;
         if meta.is_dir() {
+            let name = p
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let base = if name.is_empty() {
+                rel_dir.to_string()
+            } else if rel_dir.is_empty() {
+                name
+            } else {
+                format!("{rel_dir}/{name}")
+            };
             let mut entries: Vec<_> = std::fs::read_dir(p)?
                 .filter_map(|e| e.ok())
                 .map(|e| e.path())
                 .collect();
             entries.sort();
             for e in entries {
-                let name = e
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_default();
-                let rel = if rel_dir.is_empty() {
-                    name.clone()
-                } else {
-                    format!("{rel_dir}/{name}")
-                };
-                walk(&e, &rel, out)?;
+                walk(&e, &base, out)?;
             }
         } else if meta.is_file() {
             let name = p
@@ -2525,6 +2531,32 @@ mod resolve_tests {
     use super::Engine;
     use fj_protocol::ErrorCode;
     use fj_protocol::manifest::FileEntry;
+
+    #[test]
+    fn collect_files_keeps_the_picked_directory() {
+        let base = std::env::temp_dir().join(format!("fj-walk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("D/sub")).unwrap();
+        std::fs::write(base.join("D/a.bin"), b"a").unwrap();
+        std::fs::write(base.join("D/sub/s.bin"), b"s").unwrap();
+        std::fs::write(base.join("top.bin"), b"t").unwrap();
+        let entries = super::collect_files(&[base.join("D"), base.join("top.bin")]).unwrap();
+        let mut got: Vec<(String, String)> = entries
+            .iter()
+            .map(|(_, name, path)| (path.clone(), name.clone()))
+            .collect();
+        got.sort();
+        assert_eq!(
+            got,
+            vec![
+                (String::new(), "top.bin".to_string()),
+                ("D".to_string(), "a.bin".to_string()),
+                ("D/sub".to_string(), "s.bin".to_string()),
+            ],
+            "a picked directory keeps its name; a plain file lands at the root"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     fn entry(path: &str, name: &str) -> FileEntry {
         FileEntry {

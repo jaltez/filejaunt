@@ -51,7 +51,7 @@ cd web && npm ci && node build.mjs
 
 # CLI
 cargo install --path crates/fj-cli
-filejaunt send FILE...          # prints passphrase + blob-1, waits for blob-2
+filejaunt send FILE|DIR...     # a directory lands under its own name; prints passphrase + blob-1, waits for blob-2
 filejaunt receive --out DIR     # paste blob-1, type the passphrase, paste blob-2 back
 filejaunt doctor --stun public  # NAT diagnosis
 filejaunt verify --receipt FILE # receipt check (exit 0 VALID / 3 INVALID)

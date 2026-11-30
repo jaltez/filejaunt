@@ -4,6 +4,39 @@ use fj_e2e::cli::{PairOpts, run_transfer, sha256_file};
 
 #[test]
 #[ignore] // e2e: run with `cargo test --test cli_transfer -- --ignored`
+fn cli_send_directory_keeps_its_name() {
+    let src = "/tmp/fj-e2e-dir-src";
+    let out = "/tmp/fj-e2e-dir-out";
+    let _ = std::fs::remove_dir_all(src);
+    let _ = std::fs::remove_dir_all(out);
+    std::fs::create_dir_all(format!("{src}/tree/sub")).unwrap();
+    std::fs::write(format!("{src}/tree/a.bin"), b"alpha").unwrap();
+    std::fs::write(format!("{src}/tree/sub/b.bin"), b"beta").unwrap();
+
+    let arg = format!("{src}/tree");
+    let outcome = run_transfer(&[arg.as_str()], out, PairOpts::default());
+    assert_eq!(
+        outcome.receiver.exit_code(),
+        0,
+        "receiver: {}",
+        outcome.receiver.stderr
+    );
+    assert_eq!(outcome.sender.exit_code(), 0, "sender");
+    // the picked folder name is part of the receiver-side path (web parity):
+    // before the fix, files landed under name/name with the folder missing
+    assert_eq!(
+        std::fs::read(format!("{out}/tree/a.bin")).unwrap(),
+        b"alpha"
+    );
+    assert_eq!(
+        std::fs::read(format!("{out}/tree/sub/b.bin")).unwrap(),
+        b"beta"
+    );
+    assert!(!std::path::Path::new(&format!("{out}/a.bin/tree")).exists());
+}
+
+#[test]
+#[ignore] // e2e: run with `cargo test --test cli_transfer -- --ignored`
 fn cli_transfer_50mib() {
     let out = "/tmp/fj-e2e-transfer";
     let _ = std::fs::remove_dir_all(out);
