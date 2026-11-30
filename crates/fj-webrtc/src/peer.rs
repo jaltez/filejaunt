@@ -13,6 +13,9 @@
 //!   Inbound frames go through the async callback awaited by the channel's
 //!   read loop: a callback that awaits on a bounded queue applies real
 //!   backpressure to the peer instead of buffering without limit.
+//!   Each channel delivers through one queue with at most one drain at a
+//!   time (its read loop or the `on_frame` installer), so frames never
+//!   arrive out of order nor two callbacks at once.
 //! - Selected candidate type + basic stats for the UI badge.
 
 use std::collections::VecDeque;
@@ -37,8 +40,9 @@ use webrtc::stats::{StatsReport, StatsReportType};
 
 use fj_protocol::{BACKPRESSURE_HIGH_BYTES, GATHER_TIMEOUT_MS};
 
-/// Upper bound on the bytes buffered for callbacks that are not installed
-/// yet. A peer that overshoots it is treated as dead.
+/// Upper bound on the bytes of frames queued for their callback: arrived
+/// before it was installed, or while another task was mid-delivery. A peer
+/// that overshoots it is treated as dead.
 pub const EARLY_MAX_BYTES: usize = 4 << 20;
 
 /// How long a `Disconnected` peer connection has to come back before it is
@@ -46,12 +50,26 @@ pub const EARLY_MAX_BYTES: usize = 4 << 20;
 pub const DISCONNECT_GRACE: Duration = Duration::from_secs(10);
 
 /// STUN/TURN configuration.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct IceConfig {
     /// `stun:host:port` URLs.
     pub stun: Vec<String>,
     /// (url, username, credential).
     pub turn: Option<(String, String, String)>,
+}
+
+/// The TURN credential is a shared secret: it never reaches a log or a
+/// panic message through `Debug`.
+impl std::fmt::Debug for IceConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IceConfig")
+            .field("stun", &self.stun)
+            .field(
+                "turn",
+                &self.turn.as_ref().map(|(url, user, _)| (url, user, "***")),
+            )
+            .finish()
+    }
 }
 
 impl IceConfig {
@@ -89,18 +107,95 @@ pub struct Stats {
 /// Per-frame callback: webrtc-rs awaits it in the channel's read loop.
 pub type FrameCb = Arc<dyn Fn(Vec<u8>) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
-/// Frames that arrived before a callback was installed, per channel.
+/// Per-channel frame delivery. Every frame of a channel goes through ONE
+/// queue drained by at most one task at a time — the channel's read loop or
+/// the task installing a callback in [`PeerHandle::on_frame`] — so a frame
+/// that arrives while earlier ones are being delivered waits its turn
+/// instead of running a second callback beside them.
+///
+/// The three per-channel vectors always have the same length: every index
+/// is made through `grow`, and `reset` sizes them together.
 #[derive(Default)]
-struct Early {
+struct Ingress {
+    /// Installed callback per channel.
+    cbs: Vec<Option<FrameCb>>,
+    /// Frames waiting to be delivered: they arrived before the callback
+    /// was installed, or while another task was mid-delivery.
     queues: Vec<VecDeque<Vec<u8>>>,
+    /// Per channel: a task holds the drain; every other pusher only queues.
+    draining: Vec<bool>,
+    /// Bytes queued across every channel.
     bytes: usize,
+}
+
+impl Ingress {
+    /// Make index `idx` exist.
+    fn grow(&mut self, idx: usize) {
+        if self.cbs.len() <= idx {
+            self.cbs.resize(idx + 1, None);
+            self.queues.resize(idx + 1, VecDeque::new());
+            self.draining.resize(idx + 1, false);
+        }
+    }
+
+    /// Queue a frame; `None` once the backlog is over `EARLY_MAX_BYTES` (the
+    /// caller treats the peer as dead).
+    fn push(&mut self, idx: usize, bytes: Vec<u8>) -> Option<()> {
+        if self.bytes + bytes.len() > EARLY_MAX_BYTES {
+            return None;
+        }
+        self.grow(idx);
+        self.bytes += bytes.len();
+        self.queues[idx].push_back(bytes);
+        Some(())
+    }
+
+    /// Install the callback for channel `idx`.
+    fn install(&mut self, idx: usize, cb: FrameCb) {
+        self.grow(idx);
+        self.cbs[idx] = Some(cb);
+    }
+
+    /// Offer side: a fresh channel set — no callbacks installed, nothing
+    /// queued (no channel existed before the offer).
+    fn reset(&mut self, channels: usize) {
+        self.cbs = vec![None; channels];
+        self.queues = vec![VecDeque::new(); channels];
+        self.draining = vec![false; channels];
+        self.bytes = 0;
+    }
+
+    /// Take the drain of channel `idx`: its callback and the first queued
+    /// frame, when a callback is installed, nobody is draining and something
+    /// is queued.
+    fn claim(&mut self, idx: usize) -> Option<(FrameCb, Vec<u8>)> {
+        if self.draining.get(idx).copied().unwrap_or(false) {
+            return None;
+        }
+        let cb = self.cbs.get(idx)?.clone()?;
+        let bytes = self.queues.get_mut(idx)?.pop_front()?;
+        self.bytes -= bytes.len();
+        self.draining[idx] = true;
+        Some((cb, bytes))
+    }
+
+    /// Next frame of a drain; `None` hands the drain back (queue empty).
+    fn next(&mut self, idx: usize) -> Option<Vec<u8>> {
+        let bytes = self.queues[idx].pop_front();
+        match &bytes {
+            Some(b) => self.bytes -= b.len(),
+            None => self.draining[idx] = false,
+        }
+        bytes
+    }
 }
 
 /// State shared with channel callbacks (no Arc cycles with PeerHandle).
 struct PeerState {
     channels: Mutex<Vec<Option<Arc<RTCDataChannel>>>>,
-    cbs: Mutex<Vec<Option<FrameCb>>>,
-    early: std::sync::Mutex<Early>,
+    /// Callbacks and frames in flight under one lock: installing a callback
+    /// and taking the drain are a single step.
+    ingress: std::sync::Mutex<Ingress>,
     expected: AtomicUsize,
     opened: AtomicUsize,
     connected: AtomicBool,
@@ -114,31 +209,51 @@ struct PeerState {
 }
 
 impl PeerState {
-    /// Buffer a frame for a channel whose callback is not installed yet.
-    /// Over `EARLY_MAX_BYTES` the frame is dropped and the peer marked dead.
-    fn stash_early(&self, idx: usize, bytes: Vec<u8>) {
-        let mut early = self.early.lock().unwrap();
-        if early.bytes + bytes.len() > EARLY_MAX_BYTES {
-            drop(early);
-            self.mark_dead();
-            return;
+    fn new() -> Self {
+        PeerState {
+            channels: Mutex::new(vec![]),
+            ingress: std::sync::Mutex::new(Ingress::default()),
+            expected: AtomicUsize::new(0),
+            opened: AtomicUsize::new(0),
+            connected: AtomicBool::new(false),
+            disconnected: AtomicBool::new(false),
+            dead: AtomicBool::new(false),
+            notify: Notify::new(),
         }
-        if idx >= early.queues.len() {
-            early.queues.resize_with(idx + 1, Default::default);
-        }
-        early.bytes += bytes.len();
-        early.queues[idx].push_back(bytes);
     }
 
-    /// Take back everything buffered for `idx`.
-    fn take_early(&self, idx: usize) -> Vec<Vec<u8>> {
-        let mut early = self.early.lock().unwrap();
-        let Some(q) = early.queues.get_mut(idx) else {
-            return vec![];
+    /// Route one frame of channel `idx` to its callback (what the channel's
+    /// read loop calls per message). The frame queues when the callback is
+    /// not installed yet or another task is mid-delivery; otherwise this
+    /// caller runs the drain, awaiting the callback here — that wait is the
+    /// backpressure on the peer. A backlog over `EARLY_MAX_BYTES` marks the
+    /// peer dead.
+    async fn deliver(self: &Arc<Self>, idx: usize, bytes: Vec<u8>) {
+        let claim = {
+            let mut ing = self.ingress.lock().unwrap();
+            if ing.push(idx, bytes).is_none() {
+                drop(ing);
+                self.mark_dead();
+                return;
+            }
+            ing.claim(idx)
         };
-        let taken: Vec<Vec<u8>> = q.drain(..).collect();
-        early.bytes -= taken.iter().map(|b| b.len()).sum::<usize>();
-        taken
+        if let Some((cb, first)) = claim {
+            self.drain(idx, cb, first).await;
+        }
+    }
+
+    /// Deliver `first` and everything queued behind it, in order, holding
+    /// the drain of channel `idx` until the queue is empty. Pushers that
+    /// come meanwhile only queue.
+    async fn drain(&self, idx: usize, cb: FrameCb, first: Vec<u8>) {
+        let mut bytes = first;
+        loop {
+            cb(bytes).await;
+            let next = self.ingress.lock().unwrap().next(idx);
+            let Some(next) = next else { return };
+            bytes = next;
+        }
     }
 
     /// Bind a channel the peer announced: the label must be a canonical
@@ -238,17 +353,7 @@ impl PeerHandle {
             .with_setting_engine(se)
             .build();
         let pc = api.new_peer_connection(ice.to_rtc()).await?;
-        let state = Arc::new(PeerState {
-            channels: Mutex::new(vec![]),
-            cbs: Mutex::new(vec![]),
-            early: std::sync::Mutex::new(Early::default()),
-            expected: AtomicUsize::new(0),
-            opened: AtomicUsize::new(0),
-            connected: AtomicBool::new(false),
-            disconnected: AtomicBool::new(false),
-            dead: AtomicBool::new(false),
-            notify: Notify::new(),
-        });
+        let state = Arc::new(PeerState::new());
 
         // connection liveness: mark the peer dead so the transfer loop stops
         {
@@ -306,11 +411,9 @@ impl PeerHandle {
         self.state.expected.store(channels, Ordering::SeqCst);
         {
             let mut ch = self.state.channels.lock().await;
-            let mut cbs = self.state.cbs.lock().await;
             ch.clear();
-            cbs.clear();
             ch.resize(channels, None);
-            cbs.resize(channels, None);
+            self.state.ingress.lock().unwrap().reset(channels);
         }
         self.state.opened.store(0, Ordering::SeqCst);
         for i in 0..channels {
@@ -339,8 +442,10 @@ impl PeerHandle {
         {
             // keep any callbacks already installed (glue registers them
             // before applying the offer); just size the registry
-            let mut cbs = self.state.cbs.lock().await;
-            cbs.resize(channels, None);
+            let mut ing = self.state.ingress.lock().unwrap();
+            if ing.cbs.len() < channels {
+                ing.grow(channels - 1);
+            }
         }
         self.pc
             .set_remote_description(RTCSessionDescription::offer(offer_sdp.to_string())?)
@@ -397,26 +502,27 @@ impl PeerHandle {
     }
 
     /// Install a frame callback for channel `ch` (binary messages only) and
-    /// deliver the frames that arrived before installation. The callback is
-    /// awaited in the channel's read loop, so an awaiting callback pauses
-    /// that channel until it returns.
+    /// deliver what is queued for it, in arrival order: the frames that
+    /// came before installation and whatever the read loop queues while
+    /// this runs (it only queues, so nothing overtakes them and no second
+    /// callback runs beside this one). Should the read loop already hold the
+    /// drain, that drain delivers the queue and this returns at once. The
+    /// callback is awaited in the draining task, so an awaiting callback
+    /// pauses the channel until it returns; a later install applies from
+    /// the next drain.
     pub async fn on_frame<F, Fut>(&self, ch: usize, cb: F)
     where
         F: Fn(Vec<u8>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
         let cb: FrameCb = Arc::new(move |bytes| Box::pin(cb(bytes)));
-        {
-            let mut cbs = self.state.cbs.lock().await;
-            if ch >= cbs.len() {
-                cbs.resize(ch + 1, None);
-            }
-            cbs[ch] = Some(cb.clone());
-        }
-        // frames are only stashed while no callback is installed, so this
-        // drains everything that was queued and leaves nothing behind
-        for bytes in self.state.take_early(ch) {
-            cb(bytes).await;
+        let claim = {
+            let mut ing = self.state.ingress.lock().unwrap();
+            ing.install(ch, cb);
+            ing.claim(ch)
+        };
+        if let Some((cb, first)) = claim {
+            self.state.drain(ch, cb, first).await;
         }
     }
 
@@ -536,12 +642,7 @@ fn wire_channel(dc: &Arc<RTCDataChannel>, idx: usize, state: &Arc<PeerState>) {
                 if msg.is_string {
                     return;
                 }
-                let bytes = msg.data.to_vec();
-                let cb = state.cbs.lock().await.get(idx).cloned().flatten();
-                match cb {
-                    Some(cb) => cb(bytes).await,
-                    None => state.stash_early(idx, bytes),
-                }
+                state.deliver(idx, msg.data.to_vec()).await;
             })
         }));
     }
@@ -634,38 +735,53 @@ mod tests {
 
     #[tokio::test]
     async fn early_buffer_is_bounded() {
-        let state = PeerState {
-            channels: Mutex::new(vec![]),
-            cbs: Mutex::new(vec![]),
-            early: std::sync::Mutex::new(Early::default()),
-            expected: AtomicUsize::new(1),
-            opened: AtomicUsize::new(0),
-            connected: AtomicBool::new(false),
-            disconnected: AtomicBool::new(false),
-            dead: AtomicBool::new(false),
-            notify: Notify::new(),
-        };
+        let state = Arc::new(PeerState::new());
         let half = vec![0u8; EARLY_MAX_BYTES / 2];
-        state.stash_early(0, half.clone());
-        state.stash_early(0, half.clone());
+        // no callback yet: the frames wait in the queue
+        state.deliver(0, half.clone()).await;
+        state.deliver(0, half.clone()).await;
         assert!(!state.dead.load(Ordering::SeqCst));
         // one byte over the cap: dropped and the peer is dead
-        state.stash_early(0, vec![0u8; EARLY_MAX_BYTES / 2 + 1]);
+        state.deliver(0, vec![0u8; EARLY_MAX_BYTES / 2 + 1]).await;
         assert!(state.dead.load(Ordering::SeqCst));
-        assert_eq!(state.early.lock().unwrap().queues[0].len(), 2);
+        {
+            let ing = state.ingress.lock().unwrap();
+            assert_eq!(ing.queues[0].len(), 2);
+            assert_eq!(ing.bytes, EARLY_MAX_BYTES);
+        }
         // draining releases the whole budget
-        assert_eq!(state.take_early(0).len(), 2);
-        assert_eq!(state.early.lock().unwrap().bytes, 0);
-        assert!(state.take_early(0).is_empty());
-        assert!(state.take_early(7).is_empty());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<usize>();
+        let claim = {
+            let mut ing = state.ingress.lock().unwrap();
+            ing.install(
+                0,
+                Arc::new(move |bytes| {
+                    let tx = tx.clone();
+                    Box::pin(async move {
+                        let _ = tx.send(bytes.len());
+                    })
+                }),
+            );
+            ing.claim(0)
+        };
+        let (cb, first) = claim.expect("the queue is drained");
+        state.drain(0, cb, first).await;
+        assert_eq!(rx.try_recv(), Ok(EARLY_MAX_BYTES / 2));
+        assert_eq!(rx.try_recv(), Ok(EARLY_MAX_BYTES / 2));
+        let mut ing = state.ingress.lock().unwrap();
+        assert_eq!(ing.bytes, 0);
+        assert!(!ing.draining[0]);
+        assert!(ing.claim(0).is_none(), "nothing left to drain");
+        // a channel that never saw a frame has nothing either
+        assert!(ing.claim(7).is_none());
     }
 
     #[tokio::test]
     async fn early_frames_flush_once_and_are_cleared() {
         let a = PeerHandle::new(&IceConfig::default()).await.unwrap();
         // callback installed after frames were already buffered
-        a.state.stash_early(0, b"first".to_vec());
-        a.state.stash_early(0, b"second".to_vec());
+        a.state.deliver(0, b"first".to_vec()).await;
+        a.state.deliver(0, b"second".to_vec()).await;
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
         a.on_frame(0, move |bytes| {
             let tx = tx.clone();
@@ -676,7 +792,7 @@ mod tests {
         .await;
         assert_eq!(rx.try_recv().unwrap(), b"first");
         assert_eq!(rx.try_recv().unwrap(), b"second");
-        assert!(a.state.early.lock().unwrap().bytes == 0);
+        assert!(a.state.ingress.lock().unwrap().bytes == 0);
         // a second install must not replay them
         let (tx2, mut rx2) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
         a.on_frame(0, move |bytes| {
@@ -688,6 +804,110 @@ mod tests {
         .await;
         assert!(rx2.try_recv().is_err(), "early queue was drained");
         a.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_live_frame_waits_behind_the_early_ones() {
+        // E1 and E2 arrived before the callback. While the installer
+        // delivers E1, the read loop routes L1: it must neither run a second
+        // callback beside E1 nor overtake E2.
+        let state = Arc::new(PeerState::new());
+        state.deliver(0, b"E1".to_vec()).await;
+        state.deliver(0, b"E2".to_vec()).await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let installer = {
+            let state = state.clone();
+            let gate = gate.clone();
+            tokio::spawn(async move {
+                let cb: FrameCb = Arc::new(move |bytes| {
+                    let tx = tx.clone();
+                    let gate = gate.clone();
+                    Box::pin(async move {
+                        let park = bytes == b"E1";
+                        tx.send(bytes).unwrap();
+                        if park {
+                            let _permit = gate.acquire().await;
+                        }
+                    })
+                });
+                let claim = {
+                    let mut ing = state.ingress.lock().unwrap();
+                    ing.install(0, cb);
+                    ing.claim(0)
+                };
+                let (cb, first) = claim.expect("the installer takes the drain");
+                state.drain(0, cb, first).await;
+            })
+        };
+        // the installer is parked inside E1's callback
+        assert_eq!(rx.recv().await, Some(b"E1".to_vec()));
+        state.deliver(0, b"L1".to_vec()).await;
+        assert!(
+            rx.try_recv().is_err(),
+            "no second callback while the installer is mid-delivery"
+        );
+        gate.add_permits(1);
+        installer.await.unwrap();
+        assert_eq!(rx.recv().await, Some(b"E2".to_vec()));
+        assert_eq!(rx.recv().await, Some(b"L1".to_vec()));
+        assert!(rx.try_recv().is_err(), "each frame exactly once");
+        assert!(!state.ingress.lock().unwrap().draining[0]);
+    }
+
+    #[test]
+    fn ice_config_debug_redacts_the_turn_credential() {
+        let ice = IceConfig {
+            stun: vec!["stun:stun.example.com:3478".into()],
+            turn: Some((
+                "turn:turn.example.com:3478".into(),
+                "user".into(),
+                "s3cret-pass".into(),
+            )),
+        };
+        let shown = format!("{ice:?}");
+        assert!(!shown.contains("s3cret-pass"), "{shown}");
+        assert!(shown.contains("stun.example.com") && shown.contains("turn.example.com"));
+        assert!(shown.contains("***"));
+    }
+
+    #[tokio::test]
+    async fn callbacks_installed_after_the_offer_still_deliver() {
+        // the engine's order: create_offer, then wire_frames on both sides
+        let a = PeerHandle::new(&IceConfig::default()).await.unwrap();
+        let b = PeerHandle::new(&IceConfig::default()).await.unwrap();
+        let offer = a.create_offer(1).await.unwrap();
+        let (tx_a, mut rx_a) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
+        a.on_frame(0, move |bytes| {
+            let tx = tx_a.clone();
+            async move {
+                let _ = tx.send(bytes).await;
+            }
+        })
+        .await;
+        let answer = b.accept_offer(&offer, 1).await.unwrap();
+        let (tx_b, mut rx_b) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
+        b.on_frame(0, move |bytes| {
+            let tx = tx_b.clone();
+            async move {
+                let _ = tx.send(bytes).await;
+            }
+        })
+        .await;
+        a.set_answer(&answer).await.unwrap();
+        a.wait_channels_open(Duration::from_secs(10)).await.unwrap();
+        b.wait_channels_open(Duration::from_secs(10)).await.unwrap();
+        a.send_backpressured(0, b"to-b".to_vec()).await.unwrap();
+        b.send_backpressured(0, b"to-a".to_vec()).await.unwrap();
+        for rx in [&mut rx_b, &mut rx_a] {
+            let got = tokio::time::timeout(Duration::from_secs(15), rx.recv())
+                .await
+                .expect("frame arrives")
+                .expect("channel open");
+            assert!(got == b"to-b" || got == b"to-a", "{got:?}");
+        }
+        a.close().await.unwrap();
+        b.close().await.unwrap();
     }
 
     #[tokio::test]

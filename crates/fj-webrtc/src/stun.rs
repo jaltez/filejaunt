@@ -25,19 +25,61 @@ fn io_err(ctx: &str, e: std::io::Error) -> fj_protocol::Error {
     fj_protocol::Error::new(ErrorCode::IceFailed, format!("{ctx}: {e}"))
 }
 
-/// Probe one STUN server; None on timeout/failure after retries.
-pub fn stun_probe_one(url: &str) -> Option<SocketAddr> {
-    let host_port = url.strip_prefix("stun:").unwrap_or(url);
-    let (host, port) = match host_port.rsplit_once(':') {
-        Some((h, p)) => (h.to_string(), p.parse::<u16>().unwrap_or(3478)),
-        None => (host_port.to_string(), 3478),
+/// `host` and port of a STUN URL for the UDP probe: what an ICE server list
+/// carries — `stun:` and `stuns:` schemes (RFC 7064), a bracketed or bare
+/// IPv6 literal, an optional `?transport=` parameter — and port 3478 unless
+/// written. `None` when the URL names no server.
+///
+/// `stuns:` is probed as `stun:`: the Binding Request is the same on the
+/// wire and an answer proves UDP works just the same; only the TLS path
+/// stays untested.
+fn parse_stun_url(url: &str) -> Option<(String, u16)> {
+    let rest = url
+        .strip_prefix("stuns:")
+        .or_else(|| url.strip_prefix("stun:"))
+        .unwrap_or(url);
+    // parameters and a fragment describe the server, they do not name it
+    let rest = rest.split(['?', '#']).next().unwrap_or("");
+    let (host, port) = if let Some(literal) = rest.strip_prefix('[') {
+        // [v6] or [v6]:port
+        let (host, after) = literal.split_once(']')?;
+        (host, after.strip_prefix(':'))
+    } else if rest.matches(':').count() > 1 {
+        // a bare IPv6 literal: more colons than a host:port pair has
+        (rest, None)
+    } else {
+        match rest.rsplit_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (rest, None),
+        }
     };
-    let addr = (host.as_str(), port).to_socket_addrs().ok()?.next()?;
-    probe_addr(addr).ok().flatten()
+    if host.is_empty() {
+        return None;
+    }
+    let port = match port {
+        None => 3478,
+        Some(p) => p.parse().ok()?,
+    };
+    Some((host.to_string(), port))
+}
+
+/// Probe one STUN server; None on timeout/failure after retries. Every
+/// address the name resolves to is tried in turn (the first to answer wins)
+/// over a socket of its own family.
+pub fn stun_probe_one(url: &str) -> Option<SocketAddr> {
+    let (host, port) = parse_stun_url(url)?;
+    let addrs = (host.as_str(), port).to_socket_addrs().ok()?;
+    addrs.filter_map(|a| probe_addr(a).ok().flatten()).next()
 }
 
 fn probe_addr(server: SocketAddr) -> Result<Option<SocketAddr>> {
-    let socket = UdpSocket::bind("0.0.0.0:0").map_err(|e| crate::stun::io_err("udp bind", e))?;
+    // a socket of the server's family: an IPv6 server is not reachable from
+    // 0.0.0.0, nor an IPv4 one from [::]
+    let local = match server {
+        SocketAddr::V4(_) => "0.0.0.0:0",
+        SocketAddr::V6(_) => "[::]:0",
+    };
+    let socket = UdpSocket::bind(local).map_err(|e| crate::stun::io_err("udp bind", e))?;
     socket
         .connect(server)
         .map_err(|e| crate::stun::io_err("udp connect", e))?;
@@ -180,5 +222,125 @@ mod tests {
             u32::from_be_bytes([req[4], req[5], req[6], req[7]]),
             MAGIC_COOKIE
         );
+    }
+
+    /// A Binding Success Response naming `mapped`, either family.
+    fn binding_response(txid: &[u8; 12], mapped: SocketAddr) -> Vec<u8> {
+        // XOR-MAPPED-ADDRESS: reserved(1) family(1) xport(2) xaddr(4|16)
+        let (family, raw, mask): (u8, Vec<u8>, Vec<u8>) = match mapped.ip() {
+            std::net::IpAddr::V4(v4) => (
+                0x01,
+                v4.octets().to_vec(),
+                MAGIC_COOKIE.to_be_bytes().to_vec(),
+            ),
+            std::net::IpAddr::V6(v6) => {
+                let mut mask = MAGIC_COOKIE.to_be_bytes().to_vec();
+                mask.extend_from_slice(txid);
+                (0x02, v6.octets().to_vec(), mask)
+            }
+        };
+        let mut attr = vec![0, family];
+        attr.extend_from_slice(&(mapped.port() ^ (MAGIC_COOKIE >> 16) as u16).to_be_bytes());
+        attr.extend(raw.iter().zip(&mask).map(|(b, k)| b ^ k));
+        let mut m = Vec::new();
+        m.extend_from_slice(&0x0101u16.to_be_bytes());
+        m.extend_from_slice(&(attr.len() as u16).to_be_bytes());
+        m.extend_from_slice(&MAGIC_COOKIE.to_be_bytes());
+        m.extend_from_slice(txid);
+        m.extend_from_slice(&0x0020u16.to_be_bytes());
+        m.extend_from_slice(&(attr.len() as u16).to_be_bytes());
+        m.extend_from_slice(&attr);
+        m
+    }
+
+    /// Answers Binding Requests on a loopback socket until 5 s pass without
+    /// one; returns the address to point a STUN URL at.
+    fn fake_stun_server(local: &str) -> Option<(SocketAddr, std::thread::JoinHandle<()>)> {
+        let socket = UdpSocket::bind(local).ok()?;
+        socket.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+        let addr = socket.local_addr().ok()?;
+        let thread = std::thread::spawn(move || {
+            let mut buf = [0u8; 1024];
+            while let Ok((n, from)) = socket.recv_from(&mut buf) {
+                if n >= 20 && buf[0..2] == [0x00, 0x01] {
+                    let txid: [u8; 12] = buf[8..20].try_into().unwrap();
+                    let _ = socket.send_to(&binding_response(&txid, from), from);
+                }
+            }
+        });
+        Some((addr, thread))
+    }
+
+    #[test]
+    fn parses_stun_urls() {
+        let p = parse_stun_url;
+        assert_eq!(
+            p("stun:stun.example.com"),
+            Some(("stun.example.com".into(), 3478))
+        );
+        assert_eq!(
+            p("stun:stun.example.com:19302"),
+            Some(("stun.example.com".into(), 19302))
+        );
+        // stuns: is probed as stun:
+        assert_eq!(
+            p("stuns:stun.example.com:3478"),
+            p("stun:stun.example.com:3478")
+        );
+        // bracketed and bare IPv6 literals
+        assert_eq!(
+            p("stun:[2001:db8::1]:3478"),
+            Some(("2001:db8::1".into(), 3478))
+        );
+        assert_eq!(p("stun:[2001:db8::1]"), Some(("2001:db8::1".into(), 3478)));
+        assert_eq!(p("stun:2001:db8::1"), Some(("2001:db8::1".into(), 3478)));
+        // parameters and a fragment do not name the server; no scheme either
+        assert_eq!(
+            p("stun:stun.example.com:19302?transport=udp"),
+            Some(("stun.example.com".into(), 19302))
+        );
+        assert_eq!(
+            p("stun.example.com:19302"),
+            Some(("stun.example.com".into(), 19302))
+        );
+    }
+
+    #[test]
+    fn rejects_stun_urls_without_a_server() {
+        for bad in [
+            "",
+            "stun:",
+            "stuns:",
+            "stun::3478",
+            "stun:host:notaport",
+            "stun:[2001:db8::1",
+            "stun:[]:3478",
+        ] {
+            assert_eq!(parse_stun_url(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn probes_v4_and_v6_servers_in_their_own_family() {
+        let (v4, v4_thread) = fake_stun_server("127.0.0.1:0").expect("loopback v4");
+        let got = stun_probe_one(&format!("stun:127.0.0.1:{}", v4.port()));
+        assert!(
+            matches!(got, Some(a) if a.ip().is_loopback() && !a.ip().is_ipv6()),
+            "v4 server answered: {got:?}"
+        );
+        v4_thread.join().unwrap();
+
+        // a v6 literal used to fail at bind (0.0.0.0 cannot reach [::1])
+        // and the doctor reported UDP blocked
+        let Some((v6, v6_thread)) = fake_stun_server("[::1]:0") else {
+            eprintln!("no IPv6 loopback on this host: v6 probe not exercised");
+            return;
+        };
+        let got = stun_probe_one(&format!("stun:[::1]:{}", v6.port()));
+        assert!(
+            matches!(got, Some(a) if a.ip().is_loopback() && a.ip().is_ipv6()),
+            "v6 server answered: {got:?}"
+        );
+        v6_thread.join().unwrap();
     }
 }

@@ -76,12 +76,90 @@ pub fn human_error(code: &ErrorCode, msg: &str) {
     eprintln!("error [{code}]: {}", sanitize(msg));
 }
 
-/// Peer-controlled strings (TEXT/ERROR payloads) must not carry terminal
-/// escape sequences: strip C0 controls and DEL before printing.
+/// Longest peer text line printed to the terminal: a TEXT frame may carry
+/// 32 KiB, and one message must not scroll the transfer output away.
+const PEER_LINE_MAX_CHARS: usize = 512;
+
+/// Peer-controlled strings (TEXT/ERROR payloads, file names) must not carry
+/// terminal escape sequences or make the rendered line lie: C0/C1 controls,
+/// DEL and the invisible/bidi marks (the set the core rejects in file names)
+/// become spaces. No length cap — the inputs are bounded (validated names
+/// and paths, 256-character error messages); free-form peer text goes
+/// through [`sanitize_line`].
 pub fn sanitize(s: &str) -> String {
-    // Peer-controlled text never reaches the terminal with control
-    // characters: a newline could forge a "verified" line.
-    s.chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect()
+    // a newline could forge a "verified" line
+    s.chars().map(neutralize).collect()
+}
+
+/// `sanitize` plus a length cap, for free-form peer text (TEXT frames).
+pub fn sanitize_line(s: &str) -> String {
+    let mut chars = s.chars();
+    let mut out: String = chars
+        .by_ref()
+        .take(PEER_LINE_MAX_CHARS)
+        .map(neutralize)
+        .collect();
+    if chars.next().is_some() {
+        out.push_str(" …[truncated]");
+    }
+    out
+}
+
+fn neutralize(c: char) -> char {
+    let b = c as u32;
+    if c.is_control()
+        || (0x200b..=0x200f).contains(&b)
+        || (0x202a..=0x202e).contains(&b)
+        || (0x2060..=0x206f).contains(&b)
+        || b == 0xfeff
+    {
+        ' '
+    } else {
+        c
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_strips_controls_and_bidi_marks() {
+        assert_eq!(
+            sanitize("ok\r\nverified: yes\x1b[2K"),
+            "ok  verified: yes [2K"
+        );
+        assert_eq!(sanitize("a\u{7f}b\u{85}c\u{9b}d"), "a b c d");
+        // a right-to-left override must not rewrap the printed line
+        assert_eq!(sanitize("safe\u{202e}gpj.exe"), "safe gpj.exe");
+        assert_eq!(sanitize("a\u{200b}\u{feff}b"), "a  b");
+        assert_eq!(sanitize("plain café 字"), "plain café 字");
+    }
+
+    #[test]
+    fn sanitize_keeps_bounded_strings_whole() {
+        // a validated path is up to ~1.3 KiB and the consent listing must show all of it
+        let long = "x".repeat(2048);
+        assert_eq!(sanitize(&long).len(), 2048);
+    }
+
+    #[test]
+    fn sanitize_line_caps_peer_text() {
+        let short = "hello\nworld";
+        assert_eq!(sanitize_line(short), "hello world");
+        let long = "é".repeat(10_000);
+        let out = sanitize_line(&long);
+        assert_eq!(
+            out.chars().count(),
+            PEER_LINE_MAX_CHARS + " …[truncated]".chars().count()
+        );
+        assert!(out.ends_with(" …[truncated]"));
+        // exactly at the cap: no marker
+        let exact = "a".repeat(PEER_LINE_MAX_CHARS);
+        assert_eq!(sanitize_line(&exact), exact);
+        assert_eq!(
+            sanitize_line(&"a".repeat(PEER_LINE_MAX_CHARS + 1)),
+            format!("{} …[truncated]", "a".repeat(PEER_LINE_MAX_CHARS))
+        );
+    }
 }

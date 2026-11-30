@@ -15,15 +15,17 @@
 //!                    | {"t":"peer-left"} | {"t":"msg","data":"<text>"}
 //!                    | {"t":"error","msg":"..."}
 //!
-//! Limits: room id ≤ 64 hex chars, message ≤ 256 KiB, max 2 peers/room,
-//! rooms (with no connected peers) reaped after 10 minutes idle, per-peer
-//! outbound queue bounded (32 msgs / 256 KiB — slow peers are dropped, never
-//! buffered), join timeout 30 s, 20 joins/min/IP. Run behind a
+//! Limits: room id exactly 8 lowercase hex chars, message ≤ 256 KiB, max 2
+//! peers/room, rooms (with no connected peers) reaped after 10 minutes idle,
+//! per-peer outbound queue bounded (32 msgs / 256 KiB — slow peers are
+//! dropped, never buffered), join timeout 30 s, 20 joins/min/IP. SIGTERM
+//! tells every peer with a Close frame and waits up to 5 s. Run behind a
 //! TLS-terminating reverse proxy in production (clients use wss://) and set
 //! `FJ_TRUSTED_PROXIES` to its hop count: by default (unset/0) the relay
 //! ignores `X-Forwarded-For`, so a directly exposed relay cannot be handed a
 //! fresh per-IP bucket by a forged header.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::env::VarError;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
@@ -32,15 +34,19 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::close_code::AWAY;
+use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::get;
 use futures_util::{SinkExt, StreamExt};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
-const MAX_ROOM_ID: usize = 64;
+/// Room ids are exactly this many lowercase hex characters: what both
+/// clients derive from the passphrase (`room_from_passphrase`). Anything
+/// else is not a room this relay ever handed out.
+const ROOM_ID_LEN: usize = 8;
 const MAX_MSG: usize = 256 * 1024;
 const MAX_PEERS: usize = 2;
 const MAX_ROOMS: usize = 10_000;
@@ -66,6 +72,9 @@ const MAX_APP_BYTES_PER_SOCKET: usize = 512 * 1024;
 /// F10: join rate per client IP.
 const JOIN_WINDOW: Duration = Duration::from_secs(60);
 const MAX_JOINS_PER_MIN: u32 = 20;
+
+/// How long SIGTERM waits for the peers to answer their Close frame.
+const SHUTDOWN_DRAIN: Duration = Duration::from_secs(5);
 
 struct Peer {
     tx: mpsc::Sender<String>,
@@ -105,7 +114,8 @@ impl Registry {
         let per_ip = self.peers_by_ip.get(&ip).copied().unwrap_or(0);
         if per_ip >= MAX_PEERS_PER_IP || self.total_peers >= MAX_TOTAL_PEERS {
             eprintln!(
-                "refusing socket from {ip}: per-ip {per_ip}, total {}",
+                "refusing socket from {}: per-ip {per_ip}, total {}",
+                redact_for_log(ip),
                 self.total_peers
             );
             return false;
@@ -185,14 +195,73 @@ struct AppState {
     /// to have appended honest X-Forwarded-For entries (0, the default:
     /// the header is ignored).
     trusted_proxies: usize,
+    /// Live peer sessions; the shutdown drain waits for them.
+    sessions: Arc<Sessions>,
 }
 
+/// Exactly 8 lowercase hex characters. The join error says the same, and
+/// clients always send exactly that.
 fn valid_room(room: &str) -> bool {
-    !room.is_empty()
-        && room.len() <= MAX_ROOM_ID
+    room.len() == ROOM_ID_LEN
         && room
             .bytes()
-            .all(|b| b.is_ascii_digit() || b.is_ascii_lowercase())
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Live peer sessions and the shutdown handshake with them. The upgraded
+/// sockets run as detached tasks that outlive `axum::serve`'s graceful
+/// shutdown (that only drains HTTP requests): the drain here is what makes
+/// SIGTERM graceful for them.
+#[derive(Default)]
+struct Sessions {
+    /// Peer sessions still running; a `watch` so the drain can wait for zero.
+    live: watch::Sender<usize>,
+    /// Set when the process is going away: every pump answers it with a
+    /// Close frame, and the peer's reply ends its session.
+    closing: watch::Sender<bool>,
+}
+
+/// Entered by `peer_socket`, dropped once its cleanup ran: the shutdown
+/// drain waits for these.
+struct SessionGuard(Arc<Sessions>);
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        self.0.live.send_modify(|n| *n -= 1);
+    }
+}
+
+impl Sessions {
+    fn enter(self: &Arc<Self>) -> SessionGuard {
+        self.live.send_modify(|n| *n += 1);
+        SessionGuard(self.clone())
+    }
+
+    fn live(&self) -> usize {
+        *self.live.borrow()
+    }
+
+    fn begin_shutdown(&self) {
+        self.closing.send_replace(true);
+    }
+
+    /// Wait at most `wait` for every session to exit; returns how many are
+    /// still running (they are cut when `main` returns).
+    async fn wait_drained(&self, wait: Duration) -> usize {
+        let deadline = tokio::time::Instant::now() + wait;
+        let mut live = self.live.subscribe();
+        loop {
+            if *live.borrow_and_update() == 0 {
+                return 0;
+            }
+            if tokio::time::timeout_at(deadline, live.changed())
+                .await
+                .is_err()
+            {
+                return self.live();
+            }
+        }
+    }
 }
 
 fn now_line(kind: &str, extra: &str) -> String {
@@ -336,6 +405,40 @@ fn client_ip(headers: &HeaderMap, sock: SocketAddr, trusted: usize) -> IpAddr {
     }
 }
 
+static PRIVATE_SOURCE_LOG: LogGate = LogGate::new();
+const PRIVATE_SOURCE_EVERY_MS: u64 = 60_000;
+
+/// Addresses that never name an internet client: what a reverse proxy, a
+/// docker bridge or a k8s pod network looks like from the relay.
+fn is_private_or_local(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_private() || v4.is_loopback() || v4.is_link_local(),
+        IpAddr::V6(v6) => v6.is_unique_local() || v6.is_unicast_link_local() || v6.is_loopback(),
+    }
+}
+
+/// With no trusted proxy every client is keyed by the address that reached
+/// us; when that address is private, the relay sits behind a proxy that was
+/// never configured — and the whole site shares one bucket.
+fn shares_one_bucket(bucket: IpAddr, trusted: usize) -> bool {
+    trusted == 0 && is_private_or_local(bucket)
+}
+
+/// Log form of a client bucket: /24 for IPv4, /48 for IPv6 — enough to
+/// recognise a proxy or docker range, not to single out a visitor.
+fn redact_for_log(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
+            format!("{a}.{b}.{c}.0/24")
+        }
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            format!("{}/48", Ipv6Addr::new(s[0], s[1], s[2], 0, 0, 0, 0, 0))
+        }
+    }
+}
+
 /// The per-IP caps key on this, not the literal address: an IPv4-mapped IPv6
 /// address (`::ffff:1.2.3.4`, what a dual-stack listener or a proxy reports
 /// for an IPv4 client) IS the IPv4 address, and an IPv6 client is its /64 —
@@ -379,6 +482,14 @@ async fn ws_handler(
     headers: HeaderMap,
 ) -> axum::response::Response {
     let ip = client_ip(&headers, sock, state.trusted_proxies);
+    if shares_one_bucket(ip, state.trusted_proxies)
+        && PRIVATE_SOURCE_LOG.due(unix_ms(), PRIVATE_SOURCE_EVERY_MS)
+    {
+        eprintln!(
+            "relay reached through a private address with FJ_TRUSTED_PROXIES=0: \
+             all clients share one bucket"
+        );
+    }
     let admitted = state.registry.lock().unwrap().admit(ip);
     if !admitted {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
@@ -397,12 +508,15 @@ async fn ws_handler(
 }
 
 async fn peer_socket(socket: WebSocket, state: AppState, ip: IpAddr) {
+    // counted until the cleanup at the end has run: the shutdown drain waits
+    let _session = state.sessions.enter();
     let (mut tx, mut rx) = socket.split();
     let my_id = NEXT_PEER_ID.fetch_add(1, Ordering::Relaxed);
     let killed = Arc::new(AtomicBool::new(false));
     let (out_tx, mut out_rx) = mpsc::channel::<String>(PEER_QUEUE_MSGS);
     let out_bytes = Arc::new(AtomicUsize::new(0));
     let pump_bytes = out_bytes.clone();
+    let sessions = state.sessions.clone();
 
     let pump = tokio::spawn(async move {
         // Cloudflare's proxy drops idle WebSocket connections after ~100 s.
@@ -411,7 +525,23 @@ async fn peer_socket(socket: WebSocket, state: AppState, ip: IpAddr) {
         // minutes to pair would otherwise be cut mid-handshake.
         let mut ping = tokio::time::interval(Duration::from_secs(30));
         ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut closing = sessions.closing.subscribe();
         loop {
+            // a session that starts after the signal sees it at once
+            if *closing.borrow_and_update() {
+                // 1001. Nothing else goes out: the read side ends the
+                // session on the peer's Close frame and drops the queue,
+                // which is what ends the pump — the drain in `main` bounds
+                // the wait for a peer that never answers.
+                let _ = tx
+                    .send(Message::Close(Some(CloseFrame {
+                        code: AWAY,
+                        reason: Cow::Borrowed("relay shutting down"),
+                    })))
+                    .await;
+                while out_rx.recv().await.is_some() {}
+                break;
+            }
             tokio::select! {
                 _ = ping.tick() => {
                     if tx.send(Message::Ping(vec![])).await.is_err() {
@@ -425,6 +555,13 @@ async fn peer_socket(socket: WebSocket, state: AppState, ip: IpAddr) {
                         break;
                     }
                     pump_bytes.fetch_sub(len, Ordering::Relaxed);
+                }
+                changed = closing.changed() => {
+                    // the sender outlives every session: a closed channel
+                    // means the state itself is gone
+                    if changed.is_err() {
+                        break;
+                    }
                 }
             }
         }
@@ -512,10 +649,8 @@ async fn peer_socket(socket: WebSocket, state: AppState, ip: IpAddr) {
                 Some("join") => {
                     let room = v.get("room").and_then(|r| r.as_str()).unwrap_or("");
                     if !valid_room(room) {
-                        if !deliver_own(&now_line(
-                            "error",
-                            "room id must be 1..64 lowercase hex chars",
-                        )) {
+                        if !deliver_own(&now_line("error", "room id must be 8 lowercase hex chars"))
+                        {
                             break;
                         }
                         continue;
@@ -692,6 +827,7 @@ async fn main() {
         trusted_proxies,
         ..Default::default()
     };
+    let sessions = state.sessions.clone();
     tokio::spawn(reap(state.clone()));
     let app = Router::new()
         .route("/ws", get(ws_handler))
@@ -711,19 +847,7 @@ async fn main() {
     // Docker stops containers with SIGTERM: finish in-flight upgrades instead
     // of dropping every pairing on the floor.
     let shutdown = async {
-        #[cfg(unix)]
-        {
-            use tokio::signal::unix::{SignalKind, signal};
-            let mut term = signal(SignalKind::terminate()).expect("sigterm handler");
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => {},
-                _ = term.recv() => {},
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = tokio::signal::ctrl_c().await;
-        }
+        terminate_signal().await;
         eprintln!("shutting down");
     };
     axum::serve(
@@ -733,6 +857,36 @@ async fn main() {
     .with_graceful_shutdown(shutdown)
     .await
     .unwrap();
+    // The graceful shutdown above drained the HTTP requests, but upgraded
+    // sockets outlive it as detached tasks: tell every peer, then give the
+    // Close handshake a bounded moment before the runtime drops the rest.
+    // A second signal does not wait.
+    tokio::spawn(async {
+        terminate_signal().await;
+        std::process::exit(0);
+    });
+    sessions.begin_shutdown();
+    let stuck = sessions.wait_drained(SHUTDOWN_DRAIN).await;
+    if stuck > 0 {
+        eprintln!("shutdown: cutting {stuck} peer(s) that did not answer the Close frame");
+    }
+}
+
+/// SIGINT or SIGTERM.
+async fn terminate_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate()).expect("sigterm handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {},
+            _ = term.recv() => {},
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 #[cfg(test)]
@@ -998,5 +1152,291 @@ mod tests {
         let (p, _rx) = peer_with_cap(32, PEER_QUEUE_BYTES - 1);
         assert!(try_deliver(&p, "x"), "exactly at the cap still delivers");
         assert_eq!(p.bytes.load(Ordering::Relaxed), PEER_QUEUE_BYTES);
+    }
+
+    #[test]
+    fn room_ids_are_exactly_eight_lowercase_hex() {
+        for good in ["0123abcd", "deadbeef", "00000000", "ffffffff"] {
+            assert!(valid_room(good), "{good}");
+        }
+        for bad in [
+            "",
+            "abcdefg",
+            "0123abcdef", // wrong length
+            "ABCDEF01",
+            "0123ABCD", // uppercase
+            "0123efgh",
+            "0123ef_1",
+            "01 3ef01",
+            "0123éfab", // not hex
+        ] {
+            assert!(!valid_room(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn private_source_shares_one_bucket_only_without_trusted_proxies() {
+        // what a reverse proxy, a docker bridge or a k8s pod network looks like
+        for private in [
+            "10.0.0.1",
+            "172.17.0.2",
+            "172.20.0.5",
+            "192.168.65.1",
+            "127.0.0.1",
+            "169.254.10.1",
+            "::1",
+            "fe80::1",
+            "fd00::1",
+            "fc00::abcd",
+        ] {
+            assert!(is_private_or_local(ip(private)), "{private}");
+            assert!(shares_one_bucket(ip(private), 0), "{private}");
+            assert!(
+                !shares_one_bucket(ip(private), 1),
+                "{private}: behind a trusted proxy the header names the client"
+            );
+        }
+        // the mapped form a dual-stack listener reports
+        assert!(is_private_or_local(bucket_ip(ip("::ffff:10.0.0.1"))));
+        // public addresses are ordinary clients
+        for public in [
+            "8.8.8.8",
+            "172.32.0.1",
+            "172.15.255.255",
+            "192.169.0.1",
+            "11.0.0.1",
+            "2a00:1450:4001:81b::200e",
+            "2001:db8::1",
+        ] {
+            assert!(!is_private_or_local(ip(public)), "{public}");
+            assert!(!shares_one_bucket(ip(public), 0), "{public}");
+        }
+    }
+
+    #[test]
+    fn refused_buckets_are_logged_truncated() {
+        assert_eq!(redact_for_log(ip("203.0.113.7")), "203.0.113.0/24");
+        assert_eq!(redact_for_log(ip("172.17.0.9")), "172.17.0.0/24");
+        // the /64 bucket keys are cut to /48
+        assert_eq!(redact_for_log(ip("2001:db8:1:2::")), "2001:db8:1::/48");
+        assert_eq!(
+            redact_for_log(ip("2a00:1450:4001:81b::")),
+            "2a00:1450:4001::/48"
+        );
+    }
+}
+
+/// The shutdown handshake over a real socket, with a hand-rolled WebSocket
+/// client (the relay has no client dependency): it completes the upgrade
+/// itself and reads single unmasked server frames.
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    const WS_KEY: &str = "dGhlIHNhbXBsZSBub25jZQ==";
+
+    struct RawClient {
+        stream: TcpStream,
+    }
+
+    impl RawClient {
+        async fn connect(port: u16) -> RawClient {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            stream
+                .write_all(
+                    format!(
+                        "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n\
+                         Connection: Upgrade\r\nSec-WebSocket-Key: {WS_KEY}\r\n\
+                         Sec-WebSocket-Version: 13\r\n\r\n"
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                stream.read_exact(&mut byte).await.unwrap();
+                head.push(byte[0]);
+            }
+            assert!(
+                head.starts_with(b"HTTP/1.1 101"),
+                "upgrade accepted: {}",
+                String::from_utf8_lossy(&head)
+            );
+            RawClient { stream }
+        }
+
+        /// Next frame: (opcode, payload).
+        async fn frame(&mut self) -> (u8, Vec<u8>) {
+            let mut h = [0u8; 2];
+            self.stream.read_exact(&mut h).await.unwrap();
+            assert_eq!(h[0] & 0x80, 0x80, "server frames are not fragmented");
+            assert_eq!(h[1] & 0x80, 0, "server frames are not masked");
+            let len = match h[1] & 0x7f {
+                n @ 0..=125 => n as usize,
+                126 => {
+                    let mut b = [0u8; 2];
+                    self.stream.read_exact(&mut b).await.unwrap();
+                    u16::from_be_bytes(b) as usize
+                }
+                _ => unreachable!("no frame this long"),
+            };
+            let mut payload = vec![0u8; len];
+            self.stream.read_exact(&mut payload).await.unwrap();
+            (h[0] & 0x0f, payload)
+        }
+
+        /// Answer with a masked Close(1000).
+        async fn close(&mut self) {
+            self.stream
+                .write_all(&[0x88, 0x82, 0, 0, 0, 0, 0x03, 0xE8])
+                .await
+                .unwrap();
+        }
+
+        /// The server closed the connection.
+        async fn expect_closed(&mut self) {
+            let mut byte = [0u8; 1];
+            let n = tokio::time::timeout(Duration::from_secs(5), self.stream.read(&mut byte))
+                .await
+                .expect("the server closes")
+                .unwrap();
+            assert_eq!(n, 0, "EOF, not another frame");
+        }
+    }
+
+    /// The production router on a loopback port; `http_shutdown` ends the
+    /// HTTP server the way the signal does in `main`.
+    async fn spawn_relay() -> (
+        u16,
+        watch::Sender<bool>,
+        Arc<Sessions>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let state = AppState::default();
+        let sessions = state.sessions.clone();
+        let app = Router::new()
+            .route("/ws", get(ws_handler))
+            .route("/healthz", get(|| async { "ok" }))
+            .with_state(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (http_shutdown, rx) = watch::channel(false);
+        let shutdown = async move {
+            let mut rx = rx;
+            rx.wait_for(|v| *v).await.unwrap();
+        };
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(shutdown)
+            .await
+            .unwrap();
+        });
+        (port, http_shutdown, sessions, server)
+    }
+
+    async fn wait_live(sessions: &Sessions, n: usize) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while sessions.live() != n {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{n} live session(s)"));
+    }
+
+    /// The Close frame a pump sends once shutdown began (the keep-alive ping
+    /// of a fresh pump may come first).
+    async fn expect_close(peer: &mut RawClient) -> Vec<u8> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let (opcode, payload) = peer.frame().await;
+                if opcode == 0x9 {
+                    continue;
+                }
+                assert_eq!(opcode, 0x8, "a close frame, got opcode {opcode:#x}");
+                return payload;
+            }
+        })
+        .await
+        .expect("the Close frame after shutdown")
+    }
+
+    #[tokio::test]
+    async fn shutdown_closes_every_peer_and_waits_for_the_answer() {
+        let (port, http_shutdown, sessions, server) = spawn_relay().await;
+        let mut peer = RawClient::connect(port).await;
+        wait_live(&sessions, 1).await;
+        // axum's graceful shutdown does not wait for upgraded sockets: the
+        // HTTP server is gone while the peer session keeps running
+        let _ = http_shutdown.send(true);
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("the http server drains")
+            .unwrap();
+        assert_eq!(sessions.live(), 1);
+
+        sessions.begin_shutdown();
+        let drain = tokio::spawn({
+            let sessions = sessions.clone();
+            async move { sessions.wait_drained(Duration::from_secs(5)).await }
+        });
+        let payload = expect_close(&mut peer).await;
+        assert_eq!(&payload[..2], &AWAY.to_be_bytes());
+        assert!(payload[2..].starts_with(b"relay shutting down"));
+        assert!(!drain.is_finished(), "the drain waits for the peer's Close");
+        peer.close().await;
+        assert_eq!(drain.await.unwrap(), 0);
+        wait_live(&sessions, 0).await;
+        peer.expect_closed().await;
+    }
+
+    #[tokio::test]
+    async fn drain_gives_up_on_a_peer_that_never_answers() {
+        let (port, _http_shutdown, sessions, server) = spawn_relay().await;
+        let mut peer = RawClient::connect(port).await;
+        wait_live(&sessions, 1).await;
+        sessions.begin_shutdown();
+        expect_close(&mut peer).await;
+        let started = Instant::now();
+        assert_eq!(sessions.wait_drained(Duration::from_millis(300)).await, 1);
+        assert!(started.elapsed() >= Duration::from_millis(300));
+        // the session still ends cleanly once the peer does answer
+        peer.close().await;
+        assert_eq!(sessions.wait_drained(Duration::from_secs(5)).await, 0);
+        peer.expect_closed().await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_session_that_starts_after_the_signal_is_closed_at_once() {
+        // an upgrade that completes after the signal still runs peer_socket
+        let (port, _http_shutdown, sessions, server) = spawn_relay().await;
+        sessions.begin_shutdown();
+        let mut peer = RawClient::connect(port).await;
+        expect_close(&mut peer).await;
+        peer.close().await;
+        wait_live(&sessions, 0).await;
+        peer.expect_closed().await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn sessions_count_the_running_peers() {
+        let sessions = Arc::new(Sessions::default());
+        assert_eq!(sessions.wait_drained(Duration::from_secs(5)).await, 0);
+        let first = sessions.enter();
+        let second = sessions.enter();
+        assert_eq!(sessions.live(), 2);
+        drop(first);
+        assert_eq!(sessions.live(), 1);
+        drop(second);
+        assert_eq!(sessions.live(), 0);
     }
 }

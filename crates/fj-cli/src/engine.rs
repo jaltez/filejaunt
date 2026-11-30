@@ -1518,7 +1518,8 @@ impl Engine {
                 Ok(false)
             }
             Action::EmitText(t) => {
-                self.out.stderr_line(&format!("text: {}", ui::sanitize(&t)));
+                self.out
+                    .stderr_line(&format!("text: {}", ui::sanitize_line(&t)));
                 Ok(false)
             }
             // the entries wait for the consent flow (see receive)
@@ -2290,6 +2291,41 @@ pub fn parse_pairing_code(input: &str) -> Option<(String, String)> {
     }
 }
 
+/// Relay URL policy, the same as the web client's: `wss://` everywhere;
+/// plaintext `ws://` only to loopback (local development). Checked before
+/// any socket is opened. Parsed with the very `Uri` tungstenite will use,
+/// so the host decided here is the host that gets connected to.
+fn check_relay_url(url: &str) -> Result<(), ErrorCode> {
+    use tokio_tungstenite::tungstenite::http::Uri;
+    let err = |why: &str| {
+        eprintln!("relay url must use wss:// (ws:// only for localhost): {why}");
+        ErrorCode::IceFailed
+    };
+    let uri: Uri = url.parse().map_err(|_| err("not a valid url"))?;
+    // userinfo is refused outright: two parsers must never disagree on the host
+    if uri.authority().is_some_and(|a| a.as_str().contains('@')) {
+        return Err(err("userinfo is not allowed"));
+    }
+    let host = uri.host().unwrap_or("").to_ascii_lowercase();
+    let local = matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]");
+    match uri.scheme_str() {
+        Some("wss") => Ok(()),
+        Some("ws") if local => Ok(()),
+        _ => Err(err("plaintext ws:// to a non-local host")),
+    }
+}
+
+/// Caps for the relay socket. A hostile relay could otherwise make the CLI
+/// buffer a whole message before `envelope::inflate` rejects it; pairing
+/// blobs are at most 512 KiB, so 1 MiB leaves room for the JSON wrapper.
+fn relay_ws_config() -> tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
+    tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
+        max_message_size: Some(1 << 20),
+        max_frame_size: Some(1 << 20),
+        ..Default::default()
+    }
+}
+
 #[derive(Debug)]
 pub enum RelayEvent {
     PeerJoined,
@@ -2310,14 +2346,19 @@ impl RelayHandle {
     /// Connect to the relay and join the room derived from the passphrase.
     pub async fn connect(url: &str, room: &str) -> Result<RelayHandle, ErrorCode> {
         use futures_util::{SinkExt, StreamExt};
-        let (ws, _) = tokio_tungstenite::connect_async(url).await.map_err(|e| {
-            eprintln!("relay connect failed: {e}");
-            ErrorCode::IceFailed
-        })?;
+        check_relay_url(url)?;
+        let (ws, _) =
+            tokio_tungstenite::connect_async_with_config(url, Some(relay_ws_config()), false)
+                .await
+                .map_err(|e| {
+                    eprintln!("relay connect failed: {e}");
+                    ErrorCode::IceFailed
+                })?;
         let (mut sink, mut stream) = ws.split();
-        sink.send(tungstenite_text(&format!(
-            "{{\"t\":\"join\",\"room\":\"{room}\"}}"
-        )))
+        // serde escapes: the join is always exactly one JSON object
+        sink.send(tungstenite_text(
+            &serde_json::json!({ "t": "join", "room": room }).to_string(),
+        ))
         .await
         .map_err(|_| ErrorCode::IceFailed)?;
         let (blob_tx, blob_rx) = std_mpsc::sync_channel::<RelayEvent>(RELAY_QUEUE);
@@ -2495,7 +2536,46 @@ impl TakeReader {
 
 #[cfg(test)]
 mod code_tests {
-    use super::{RelayHandle, pairing_code, parse_pairing_code};
+    use super::{RelayHandle, check_relay_url, pairing_code, parse_pairing_code};
+    use fj_protocol::ErrorCode;
+
+    #[test]
+    fn relay_url_requires_wss_except_for_loopback() {
+        for ok in [
+            "wss://relay.example.com/ws",
+            "wss://relay.example.com",
+            "wss://[2001:db8::1]:443/ws",
+            "wss://127.0.0.1:8088/ws",
+            "ws://127.0.0.1:8088/ws",
+            "ws://localhost:8088/ws",
+            "ws://LOCALHOST/ws",
+            "ws://[::1]:8088/ws",
+        ] {
+            assert_eq!(check_relay_url(ok), Ok(()), "{ok}");
+        }
+        for bad in [
+            "ws://relay.example.com/ws",
+            "http://relay.example.com/ws",
+            "https://relay.example.com/ws",
+            "relay.example.com/ws",
+            "ws://127.0.0.1.example.com/ws",
+            "ws://[::1",
+            "wss://",
+            // userinfo: the host before the @ must not decide
+            "ws://127.0.0.1@evil.example/ws",
+            "ws://user:pass@127.0.0.1:8088/ws",
+            "ws://127.0.0.1:8088@evil.example/ws",
+        ] {
+            assert_eq!(check_relay_url(bad), Err(ErrorCode::IceFailed), "{bad}");
+        }
+    }
+
+    #[test]
+    fn relay_socket_caps_messages_at_one_mib() {
+        let config = super::relay_ws_config();
+        assert_eq!(config.max_message_size, Some(1 << 20));
+        assert_eq!(config.max_frame_size, Some(1 << 20));
+    }
 
     #[test]
     fn code_roundtrip() {
