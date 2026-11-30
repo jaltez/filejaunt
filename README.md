@@ -159,7 +159,7 @@ the license). See [`LICENSE`](LICENSE).
 
 - [ ] QR pairing (passphrase via QR + blob via link/separate channel)
 - [ ] Multi-receiver fan-out in the web UI (slots sharing reads)
-- [ ] Opt-in TURN with a persistent status UI (amber relay)
+- [x] Opt-in TURN with a persistent status UI (amber relay)
 - [ ] 65519 chunk-size negotiation window when the peer announces large SCTP
 - [ ] Web worker for OPFS + hashing (no jank on large transfers)
 - [ ] i18n (ES/EN) for product strings
