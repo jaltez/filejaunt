@@ -26,7 +26,7 @@ sequenceDiagram
     autonumber
     participant S as Sender (browser or CLI)
     participant R as Receiver (browser or CLI)
-    Note over S,R: no server in the path — the passphrase is spoken aloud, blobs travel by paste (or via a self-hosted relay as opaque ciphertext)
+    Note over S,R: no server in the path — the passphrase is spoken aloud, blobs travel by paste (or via a self-hosted relay)
     S->>S: hash files, gather ICE candidates
     S-->>R: blob-1 — SPAKE2 message + offer SDP (FJ1. envelope)
     R->>R: passphrase + blob-1 → SPAKE2 → session key
@@ -45,7 +45,7 @@ sequenceDiagram
 # web library + reference app
 cargo install wasm-pack --version 0.15.1 --locked
 wasm-pack build crates/fj-wasm --target web --out-dir pkg --out-name filejaunt_wasm
-cd web && npm install && node build.mjs
+cd web && npm ci && node build.mjs
 # dist/fj.js          DOM-free library (ESM, wasm inlined); see docs/LIBRARY.md
 # dist/filejaunt.html minimal reference app; open it in two tabs or two machines
 
@@ -72,9 +72,12 @@ server involved and LAN sessions use host candidates only (`--stun none`).
 non-interactive runs need `--yes`. Live share (files added or removed after
 the first list) is off unless `--live` is passed.
 With a relay, pairing collapses to a single one-line code: the room id rides
-in the code and the blobs travel through the relay encrypted — the relay
-sees only the room id and ciphertext. Both sides also print an 8-hex
-checksum to compare, which detects a MITM in the signaling path.
+in the code and the pairing blobs travel through the relay (the default
+2-paste mode carries the offer SDP in clear inside blob-1; `--private` and
+the web's `privatePairing` encrypt every SDP). The relay sees the room id,
+the blobs, their sizes and timing — never file contents. Both sides also
+print an 8-hex checksum to compare, which detects a MITM in the signaling
+path.
 
 ### Running the relay in production
 

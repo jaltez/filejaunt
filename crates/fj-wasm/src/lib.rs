@@ -274,11 +274,13 @@ impl FjCore {
     pub fn on_frame(&mut self, bytes: js_sys::Uint8Array) -> Result<(), JsValue> {
         let actions = self.with_session(|s| s.on_frame(&bytes.to_vec()))?;
         for a in actions {
-            // HELO/SDP authentication failures count as pairing failures
-            if let Action::Fail {
-                code: fj_protocol::ErrorCode::SecHelloMismatch,
-                ..
-            } = &a
+            // HELO/SDP/PAKE authentication failures count as pairing failures
+            if let Action::Fail { code, .. } = &a
+                && matches!(
+                    code,
+                    fj_protocol::ErrorCode::SecHelloMismatch
+                        | fj_protocol::ErrorCode::SecPakeFailed
+                )
                 && let Some(sess) = self.session.as_ref()
             {
                 let sid = sess.sid();
@@ -287,7 +289,7 @@ impl FjCore {
                     code: if over {
                         fj_protocol::ErrorCode::SecAttemptLimit
                     } else {
-                        fj_protocol::ErrorCode::SecHelloMismatch
+                        code.clone()
                     },
                     msg: "pairing authentication failed".into(),
                 }));

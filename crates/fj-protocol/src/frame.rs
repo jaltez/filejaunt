@@ -454,7 +454,9 @@ impl Frame {
                         format!("unknown error code {}", e.code),
                     )
                 })?;
-                Ok(Frame::Error { code, msg: e.msg })
+                // a peer must not be able to force a huge diagnostic
+                let msg: String = e.msg.chars().take(256).collect();
+                Ok(Frame::Error { code, msg })
             }
             Bye => {
                 if !payload.is_empty() {

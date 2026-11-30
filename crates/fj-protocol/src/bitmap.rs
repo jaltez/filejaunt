@@ -139,17 +139,58 @@ impl Bitmap {
             if start.saturating_add(l) > len {
                 return err(ErrorCode::BitmapCorrupt, "run out of range");
             }
-            for i in start..start + l {
-                b.set(i, true);
-            }
+            b.set_range(start, l);
             prev_end = start + l;
         }
         Ok(b)
     }
 
-    /// Merge runs into self (mark those chunks present).
-    pub fn merge_runs(&mut self, runs: &[(u64, u64)]) -> Result<()> {
+    /// Set a run of bits `[start, start+len)` word-wise (clamped to `len`).
+    /// Returns the number of bits that were newly set.
+    pub fn set_range(&mut self, start: u64, len: u64) -> u64 {
+        let end = start.saturating_add(len).min(self.len);
+        if start >= end {
+            return 0;
+        }
+        let mut added = 0u64;
+        let mut i = start;
+        let last = end - 1;
+        while i <= last {
+            let word = (i / 64) as usize;
+            let bit = (i % 64) as u32;
+            let take = (64 - bit as u64).min(last - i + 1);
+            let mask = if take >= 64 {
+                u64::MAX
+            } else {
+                ((1u64 << take) - 1) << bit
+            };
+            let old = self.words[word];
+            self.words[word] |= mask;
+            added += (self.words[word] ^ old).count_ones() as u64;
+            i += take;
+        }
+        added
+    }
+
+    /// OR `other`'s words into self (same length required). Returns the
+    /// number of bits that were newly set — O(words), never per bit.
+    pub fn or_counted(&mut self, other: &Bitmap) -> u64 {
+        if other.words.len() != self.words.len() {
+            return 0;
+        }
+        let mut added = 0u64;
+        for (a, b) in self.words.iter_mut().zip(other.words.iter()) {
+            let old = *a;
+            *a |= *b;
+            added += (*a ^ old).count_ones() as u64;
+        }
+        added
+    }
+
+    /// Merge runs into self and report how many bits are new.
+    pub fn merge_runs_counted(&mut self, runs: &[(u64, u64)]) -> Result<u64> {
         let mut prev_end = 0u64;
+        let mut added = 0u64;
         for &(start, l) in runs {
             if l == 0 {
                 return err(ErrorCode::BitmapCorrupt, "zero-length run");
@@ -160,12 +201,15 @@ impl Bitmap {
             if start.saturating_add(l) > self.len {
                 return err(ErrorCode::BitmapCorrupt, "run out of range");
             }
-            for i in start..start + l {
-                self.set(i, true);
-            }
+            added += self.set_range(start, l);
             prev_end = start + l;
         }
-        Ok(())
+        Ok(added)
+    }
+
+    /// Merge runs into self (mark those chunks present).
+    pub fn merge_runs(&mut self, runs: &[(u64, u64)]) -> Result<()> {
+        self.merge_runs_counted(runs).map(|_| ())
     }
 
     /// First `count` unset indices at or after `from`.

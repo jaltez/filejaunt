@@ -1515,7 +1515,12 @@ export class Jaunt {
   private handleWire(bytes: Uint8Array): void {
     const core = this.core;
     const gen = this.gen;
-    this.chain = this.chain.then(async () => {
+    this.chain = this.chain
+      .catch((e) => {
+        // one throwing link must not poison every later frame
+        this.log(`frame pipeline error: ${e}`);
+      })
+      .then(async () => {
       // frames queued before a reset belong to the session that was replaced
       if (!core || this.core !== core || gen !== this.gen) return;
       if (core.isFailed() || core.isDone()) return;
@@ -1602,7 +1607,12 @@ export class Jaunt {
     if (this.transport !== t || !this.core) return;
     const gen = this.gen;
     await t.waitAllOpen();
-    this.chain = this.chain.then(async () => {
+    this.chain = this.chain
+      .catch((e) => {
+        // one throwing link must not poison every later frame
+        this.log(`frame pipeline error: ${e}`);
+      })
+      .then(async () => {
       // the transport was replaced or torn down while its channels opened
       if (this.transport !== t || !this.core || gen !== this.gen) return;
       if (this.hook.state !== 'failed' && this.hook.state !== 'done') this.setState('transferring');
@@ -1941,8 +1951,9 @@ export class Jaunt {
       const room = url ? await roomFromPassphrase(this.passphrase) : null;
       if (gen !== this.gen) return;
       if (url && room) {
-        this.hook.code = `fj-${room}-${this.passphrase}`;
-        this.events.pairingCode(this.hook.code);
+        const code = `fj-${room}-${this.passphrase}`;
+        this.hook.code = E2E ? code : '';
+        this.events.pairingCode(code);
         this.events.step('resend the one-line code; pairing finishes by itself');
         this.expect = 'sender-blob2';
         this.log('resume pairing: same room (same passphrase)');

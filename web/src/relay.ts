@@ -54,6 +54,18 @@ export class RelayChannel {
 
   /** Connect and join `room`; rejects if the relay is unreachable. */
   static connect(url: string, room: string): Promise<RelayChannel> {
+    // pairing blobs are PAKE-protected, but the room id and traffic pattern
+    // are metadata: plaintext ws:// is only for local development
+    let parsed: URL;
+    try {
+      parsed = new URL(url);
+    } catch (e) {
+      return Promise.reject(new Error(`bad relay url: ${e}`));
+    }
+    const local = ['localhost', '127.0.0.1', '[::1]', '::1'].includes(parsed.hostname);
+    if (parsed.protocol !== 'wss:' && !(parsed.protocol === 'ws:' && local)) {
+      return Promise.reject(new Error('relay url must use wss:// (ws:// only for localhost)'));
+    }
     const { promise, resolve, reject } = Promise.withResolvers<RelayChannel>();
     let ws: WebSocket;
     try {
@@ -147,6 +159,11 @@ export class RelayChannel {
 
   private onFrame(line: string): void {
     if (this.gone) return;
+    // the relay is untrusted: never parse an unbounded string
+    if (line.length > 1024 * 1024) {
+      this.bye('relay message too large');
+      return;
+    }
     let v: { t?: string; data?: string; msg?: string };
     try {
       v = JSON.parse(line);
@@ -171,6 +188,10 @@ export class RelayChannel {
           clearTimeout(wait.timer);
           wait.resolve(v.data);
         } else {
+          if (this.blobs.length >= 8) {
+            this.bye('relay flooded the room');
+            return;
+          }
           this.blobs.push(v.data);
         }
         break;

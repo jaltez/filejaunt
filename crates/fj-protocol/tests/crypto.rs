@@ -105,6 +105,34 @@ fn ct_eq_basics() {
 }
 
 #[test]
+fn aes_256_gcm_known_answers() {
+    // GCM spec (McGrew–Viega) test cases 13 and 15: pins AES-256, the
+    // 96-bit nonce and the 128-bit tag that the frame layer relies on.
+    use aes_gcm::aead::{Aead, Payload};
+    use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
+    let cipher = Aes256Gcm::new((&[0u8; 32]).into());
+    let nonce = Nonce::from([0u8; 12]);
+    let ct = cipher
+        .encrypt(
+            &nonce,
+            Payload {
+                msg: &[0u8; 16],
+                aad: &[],
+            },
+        )
+        .expect("encrypt");
+    assert_eq!(
+        hex::encode(&ct),
+        "cea7403d4d606b6e074ec5d3baf39d18d0d1c8a799996bf0265b98b5d48ab919"
+    );
+    // empty plaintext: the tag alone
+    let ct = cipher
+        .encrypt(&nonce, Payload { msg: &[], aad: &[] })
+        .expect("encrypt");
+    assert_eq!(hex::encode(&ct), "530f8afbc74536b9a963b4f1c4cb738b");
+}
+
+#[test]
 fn confirm_fp_binds_both_sdps_and_sid() {
     let r = root();
     let sid = [1u8; 16];

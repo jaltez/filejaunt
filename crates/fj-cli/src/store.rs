@@ -32,7 +32,16 @@ impl Store {
     fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
         let tmp = path.with_extension("tmp");
         {
-            let mut f = std::fs::File::create(&tmp)?;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                // snapshots and receipts are per-user data: never
+                // world-readable, regardless of the umask
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(&tmp)?;
             f.write_all(data)?;
             f.sync_all()?;
         }

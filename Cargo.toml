@@ -1,3 +1,8 @@
 [workspace]
 resolver = "2"
 members = ["crates/fj-protocol", "crates/fj-webrtc", "crates/fj-cli", "crates/fj-wasm", "crates/fj-relay", "crates/xtask", "tests"]
+
+# Arithmetic on attacker-influenced lengths must never wrap silently, even in
+# release builds (the cost is noise next to AES-GCM and hashing).
+[profile.release]
+overflow-checks = true

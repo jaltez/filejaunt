@@ -398,6 +398,17 @@ async fn run(cli: Cli, out: Out, store: store::Store) -> i32 {
             0
         }
         Cmd::Verify { receipt } => {
+            match std::fs::metadata(&receipt) {
+                Ok(m) if m.len() > 1024 * 1024 => {
+                    eprintln!("receipt file too large: {}", receipt.display());
+                    return 3;
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    eprintln!("cannot read {}: {e}", receipt.display());
+                    return 2;
+                }
+            }
             let raw = match std::fs::read_to_string(&receipt) {
                 Ok(r) => r,
                 Err(e) => {

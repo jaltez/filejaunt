@@ -32,6 +32,10 @@ export class StreamPlayer {
   considerHead(index: number, data: Bytes, size: number): void {
     if (this.decided) return;
     if (this.headParts.has(index)) return;
+    // a peer that withholds chunk 0 must not grow this map without bound:
+    // only indices that can belong to the first HEAD_WINDOW bytes are kept
+    const per = Math.max(1, data.length);
+    if (this.headParts.size >= 512 || index * per >= HEAD_WINDOW * 4) return;
     this.headParts.set(index, data);
     // recompute the contiguous prefix from index 0
     this.head = [];

@@ -47,12 +47,23 @@ pairing happens).
 ## Operational limits
 
 - PAKE online: 3 failed attempts per sid in receiver memory
-  (`SEC_ATTEMPT_LIMIT`). In the CLI the limit is per process (each run is
-  one attempt); in the web the limiter lives in the tab's `FjCore`
-  instance. A HELO/SDP failure counts the same as a PAKE failure. The sid
-  is chosen by the initiator, so the limit bounds guesses against a given
-  session, not a peer that rotates sids; the ~77 bits of a 6-word
-  generated passphrase are what make online guessing infeasible.
+  (`SEC_ATTEMPT_LIMIT`) plus 30 failures per instance per hour across all
+  sids (bounds a peer that rotates sids). In the CLI the limit is per
+  process (each run is one attempt); in the web the limiter lives in the
+  tab's `FjCore` instance and counts HELO/SDP/PAKE failures alike.
+- Receipts: the passphrase-bound `macpf` derives through Argon2id
+  (memory-hard), so a leaked receipt file is not a fast offline verifier;
+  receipts minted before this change still verify (legacy derivation only
+  for verification).
+- File names: invisible/bidi/C1 bytes are rejected (rendered names cannot
+  lie); duplicate output paths are detected case- and
+  normalization-insensitively, so `A.txt`/`a.txt` cannot silently overwrite
+  on Windows/macOS.
+- Relay: room ids are never logged; a joined socket must send something
+  (the answer to the 30 s ping) at least every 90 s; each socket has a
+  64-message / 512 KiB app-message budget; SIGTERM drains gracefully.
+- CLI receiver: SIGINT aborts the consent prompt at once; snapshots and
+  receipts are written with mode 0600.
 - Manifests strictly validated (traversal-proof names/paths,
   `PATH_REJECTED` + abort). The glue never writes outside the outdir.
 - Session snapshots contain NO key material; keys are re-derived from the

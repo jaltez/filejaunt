@@ -19,7 +19,8 @@ export type { FjActionJson };
 
 // The test hook (window.__fj.passphrase) is only populated in e2e mode
 // (?e2e=1 in the URL); production pages do not expose it.
-export const E2E = typeof location !== 'undefined' && location.search.includes('e2e');
+export const E2E =
+  typeof location !== 'undefined' && new URLSearchParams(location.search).get('e2e') === '1';
 
 function plain(value: unknown): unknown {
   if (value instanceof Map) {

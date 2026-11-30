@@ -1197,7 +1197,8 @@ impl Engine {
             // the whole list before any chunk touches disk
             if rx.pending_consent.is_some() {
                 let entries = rx.pending_consent.clone().expect("checked above");
-                self.consent(&mut rx, out_dir, &entries, true).await?;
+                self.consent(&mut rx, out_dir, &entries, true, &cancel_flag)
+                    .await?;
                 rx.pending_consent = None;
                 self.emit_files_added(&entries);
                 // the prompt may have taken long: the idle clock restarts
@@ -1215,7 +1216,8 @@ impl Engine {
                     .cloned()
                     .collect();
                 if !entries.is_empty() {
-                    self.consent(&mut rx, out_dir, &entries, false).await?;
+                    self.consent(&mut rx, out_dir, &entries, false, &cancel_flag)
+                        .await?;
                 }
                 rx.consented = true;
                 // files verified in an earlier run whose rename never
@@ -1573,6 +1575,7 @@ impl Engine {
         out_dir: &Path,
         entries: &[FileEntry],
         appended: bool,
+        cancel: &Arc<AtomicBool>,
     ) -> Result<(), ErrorCode> {
         for a in rx.session.pause(FILE_ALL) {
             if self.route_receiver(rx, out_dir, a).await? {
@@ -1593,7 +1596,7 @@ impl Engine {
         } else {
             "accept and write these files?"
         };
-        let accepted = match self.ask_consent(prompt).await {
+        let accepted = match self.ask_consent(prompt, cancel).await {
             Ok(accepted) => accepted,
             Err(code) => {
                 self.refuse(rx).await;
@@ -1620,20 +1623,29 @@ impl Engine {
 
     /// `--yes` accepts; otherwise an explicit `y` is read from stdin. EOF or
     /// any other answer refuses (a script that pipes nothing must never
-    /// write files silently).
-    async fn ask_consent(&self, prompt: &str) -> Result<bool, ErrorCode> {
+    /// write files silently). SIGINT at the prompt refuses at once.
+    async fn ask_consent(&self, prompt: &str, cancel: &Arc<AtomicBool>) -> Result<bool, ErrorCode> {
         if self.yes {
             return Ok(true);
         }
         eprint!("{prompt} [y/N] ");
         let _ = std::io::stderr().flush();
-        let line = tokio::task::spawn_blocking(|| {
+        let read = tokio::task::spawn_blocking(|| {
             let mut line = String::new();
             let _ = std::io::stdin().lock().read_line(&mut line);
             line
-        })
-        .await
-        .unwrap_or_default();
+        });
+        tokio::pin!(read);
+        let line = loop {
+            tokio::select! {
+                r = &mut read => break r.unwrap_or_default(),
+                _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                    if cancel.load(Ordering::SeqCst) {
+                        return Err(ErrorCode::PeerCancel);
+                    }
+                }
+            }
+        };
         if line.trim().is_empty() {
             return Err(self.fail_event(
                 ErrorCode::PathRejected,
@@ -2418,11 +2430,17 @@ struct SendCtx {
 /// blob is extracted from `field` ("blob1"/"blob2"/"blob3"/"blob4"); in human
 /// mode the line IS the blob.
 fn read_blob_field(mode: Mode, field: &str) -> Result<String, ErrorCode> {
+    // The cap must hold before buffering: a pasted multi-GB line must not be
+    // materialized only to be rejected by envelope::inflate afterwards.
+    let limit = fj_protocol::envelope::MAX_BLOB_INPUT;
     let mut line = String::new();
-    std::io::stdin()
-        .lock()
+    let mut stdin = std::io::stdin().lock().take((limit as u64) + 4096);
+    stdin
         .read_line(&mut line)
         .map_err(|_| ErrorCode::StorageFailed)?;
+    if line.len() > limit {
+        return Err(ErrorCode::ProtoMalformed);
+    }
     let t = line.trim().to_string();
     if t.is_empty() {
         eprintln!("pairing input closed before the blob arrived (peer aborted?)");

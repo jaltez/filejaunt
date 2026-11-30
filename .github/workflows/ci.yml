@@ -72,7 +72,7 @@ jobs:
           version: v0.15.1
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: 20
+          node-version: 22
       - run: cargo build -p fj-cli --locked
       - run: npm ci
         working-directory: web
@@ -102,3 +102,24 @@ jobs:
       - run: cargo deny --locked check advisories bans licenses sources
       # the fuzz workspace has its own lockfile and dependency graph
       - run: cargo deny --manifest-path fuzz/Cargo.toml --locked check advisories bans licenses sources
+
+  # B2: the fuzz targets are compiled and (briefly) run on a schedule; the
+  # per-PR jobs stay fast. Nightly is inherent to libFuzzer and is the only
+  # floating toolchain here.
+  fuzz:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - run: rustup toolchain install nightly --profile minimal
+      - run: rustup target add x86_64-unknown-linux-gnu --toolchain nightly
+      - run: cargo install cargo-fuzz --version 0.13.2 --locked
+      - run: cargo +nightly fuzz build session_ingest
+        working-directory: fuzz
+      - run: cargo +nightly fuzz build frame_decode
+        working-directory: fuzz
+      - run: cargo +nightly fuzz run session_ingest -s none -- -max_total_time=30
+        working-directory: fuzz
+      - run: cargo +nightly fuzz run frame_decode -s none -- -max_total_time=30
+        working-directory: fuzz

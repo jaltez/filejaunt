@@ -225,7 +225,7 @@ impl Manifest {
                     format!("duplicate file id {}", f.id),
                 );
             }
-            if !superseded.contains(&f.id) && !names.insert((f.path.clone(), f.name.clone())) {
+            if !superseded.contains(&f.id) && !names.insert(normalized(&f.path, &f.name)) {
                 return err(
                     ErrorCode::PathRejected,
                     format!("duplicate path+name {} / {}", f.path, f.name),
@@ -292,6 +292,19 @@ const DOS_RESERVED: [&str; 22] = [
     "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 ];
 
+/// Case- and normalization-folded output path, so `A.txt`/`a.txt` or NFC/NFD
+/// spellings of the same name collide on case- or normalization-insensitive
+/// filesystems instead of silently overwriting each other (R8).
+fn normalized(path: &str, name: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    let joined = if path.is_empty() {
+        name.to_string()
+    } else {
+        format!("{path}/{name}")
+    };
+    joined.nfkc().collect::<String>().to_lowercase()
+}
+
 /// File name rules: 1..=255 UTF-8 bytes, no '/', '\', NUL, control chars
 /// (< 0x20), not "." or "..". Unconditional Windows-hostile rules (same
 /// criteria for sender and receiver on every platform, F11): no ':' (NTFS
@@ -308,8 +321,24 @@ pub fn validate_name(name: &str) -> Result<()> {
         return err(ErrorCode::PathRejected, "file name is a dot component");
     }
     for b in name.bytes() {
-        if b == b'/' || b == b'\\' || b == 0 || b < 0x20 {
+        if b == b'/' || b == b'\\' || b == 0 || b < 0x20 || b == 0x7f {
             return err(ErrorCode::PathRejected, "illegal byte in file name");
+        }
+    }
+    // Invisible/bidi characters make rendered names lie (RLO overrides,
+    // zero-width joiners); C1 controls and BOM are likewise never legitimate.
+    for c in name.chars() {
+        let b = c as u32;
+        if (0x80..=0x9f).contains(&b)
+            || (0x200b..=0x200f).contains(&b)
+            || (0x202a..=0x202e).contains(&b)
+            || (0x2060..=0x206f).contains(&b)
+            || b == 0xfeff
+        {
+            return err(
+                ErrorCode::PathRejected,
+                "invisible/bidi character in file name",
+            );
         }
     }
     if name.contains(':') {

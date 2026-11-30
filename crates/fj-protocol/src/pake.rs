@@ -62,7 +62,7 @@ pub fn new_sid() -> [u8; 16] {
 pub fn room_from_passphrase(passphrase: &str) -> String {
     use argon2::{Algorithm, Argon2, Params, Version};
     use sha2::Digest;
-    let canon = canonical_passphrase(passphrase);
+    let canon = Zeroizing::new(canonical_passphrase(passphrase));
     let params = Params::new(19456, 2, 1, None).expect("valid argon2 params");
     let a2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
     let mut out = [0u8; 32];
@@ -125,10 +125,36 @@ impl PakeSide {
 // pake1/pake2 messages stored in exported receipts are transcript
 // evidence, not key material.
 
+/// Failures allowed per instance inside [`LIMITER_GLOBAL_WINDOW_MS`], across
+/// all session ids: bounds a peer that rotates sids (the per-sid limit alone
+/// bounds guesses against one session only).
+pub const LIMITER_GLOBAL_FAILURES: u32 = 30;
+pub const LIMITER_GLOBAL_WINDOW_MS: u64 = 3_600_000;
+/// Per-sid entries kept before the map is reset (memory bound).
+const LIMITER_MAX_ENTRIES: usize = 1024;
+
+/// Wall clock in milliseconds; `Instant` is not available on
+/// wasm32-unknown-unknown, and `js_sys` already backs receipts there.
+fn now_ms() -> u64 {
+    #[cfg(target_arch = "wasm32")]
+    {
+        js_sys::Date::now() as u64
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+}
+
 /// In-memory, per-sid failed-PAKE counter for the receiver side.
 #[derive(Default)]
 pub struct AttemptLimiter {
     failures: HashMap<[u8; 16], u32>,
+    global_failures: u32,
+    window_start: Option<u64>,
 }
 
 impl AttemptLimiter {
@@ -136,12 +162,39 @@ impl AttemptLimiter {
         Self::default()
     }
 
+    /// Refuses without recording; call before starting a pairing.
+    pub fn check(&self, sid: &[u8; 16]) -> Result<()> {
+        if self.failures.get(sid).copied().unwrap_or(0) >= PAKE_ATTEMPT_LIMIT
+            || self.global_failures >= LIMITER_GLOBAL_FAILURES
+        {
+            return err(
+                ErrorCode::SecAttemptLimit,
+                "too many failed pairing attempts; refusing",
+            );
+        }
+        Ok(())
+    }
+
     /// Records a failed attempt for `sid`. Returns `Err(SEC_ATTEMPT_LIMIT)`
     /// when the limit is reached (the session must be refused and closed).
     pub fn record_failure(&mut self, sid: &[u8; 16]) -> Result<()> {
+        let now = now_ms();
+        let fresh_window = match self.window_start {
+            Some(t) => now.saturating_sub(t) >= LIMITER_GLOBAL_WINDOW_MS,
+            None => true,
+        };
+        if fresh_window {
+            self.window_start = Some(now);
+            self.global_failures = 0;
+        }
+        self.global_failures = self.global_failures.saturating_add(1);
+        if !self.failures.contains_key(sid) && self.failures.len() >= LIMITER_MAX_ENTRIES {
+            // bounded memory; the global window still bounds guessing
+            self.failures.clear();
+        }
         let n = self.failures.entry(*sid).or_insert(0);
-        *n += 1;
-        if *n >= PAKE_ATTEMPT_LIMIT {
+        *n = n.saturating_add(1);
+        if *n >= PAKE_ATTEMPT_LIMIT || self.global_failures >= LIMITER_GLOBAL_FAILURES {
             err(
                 ErrorCode::SecAttemptLimit,
                 "too many failed pairing attempts for this session id",

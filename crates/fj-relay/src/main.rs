@@ -3,10 +3,11 @@
 //! Room-based WebSocket relay for pairing blobs. Clients join a room by id
 //! (derived client-side from the passphrase hash — the relay cannot invert
 //! it); the relay forwards opaque text messages between the two peers of a
-//! room and sees NOTHING else:
-//!
-//! - no passphrase, no keys, no decrypted SDP, no file metadata
-//! - only the room id, opaque ciphertext blobs, sizes and timing
+//! room and sees only the room id, the pairing blobs, their sizes and timing.
+//! In the default 2-paste mode blob-1 carries the offer SDP in clear, so the
+//! relay can read the initiator's ICE candidates; private (p3) pairing sends
+//! every SDP encrypted. It also sees no file names, sizes or transfer bytes
+//! (those never touch the relay).
 //!
 //! Protocol (JSON text frames):
 //!   client → server: {"t":"join","room":"<hex>"} | {"t":"msg","data":"<text>"}
@@ -26,7 +27,7 @@
 use std::collections::HashMap;
 use std::env::VarError;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -56,6 +57,12 @@ const PEER_QUEUE_BYTES: usize = MAX_MSG;
 /// F10: a socket must join a room within this window or get dropped
 /// (anti room-squatting: connect-and-never-join holds a slot forever).
 const JOIN_TIMEOUT: Duration = Duration::from_secs(30);
+/// A joined socket must send something (the answer to our 30 s ping) within
+/// this window; a client that stopped reading pings is dead.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+/// App-message budget per socket: a pairing needs ~5 messages of ≤ ~90 KiB.
+const MAX_APP_MSGS_PER_SOCKET: u32 = 64;
+const MAX_APP_BYTES_PER_SOCKET: usize = 512 * 1024;
 /// F10: join rate per client IP.
 const JOIN_WINDOW: Duration = Duration::from_secs(60);
 const MAX_JOINS_PER_MIN: u32 = 20;
@@ -64,7 +71,16 @@ struct Peer {
     tx: mpsc::Sender<String>,
     /// Bytes queued and not yet written to the socket (pump decrements).
     bytes: Arc<AtomicUsize>,
+    /// Set when the relay drops this peer: its own read loop notices and
+    /// closes the socket instead of lingering as a zombie.
+    killed: Arc<AtomicBool>,
+    /// Connection id: cleanup clears a slot only while it still holds this
+    /// peer, never a later occupant's.
+    id: u64,
 }
+
+/// Source of connection ids for slot-ownership checks.
+static NEXT_PEER_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Deliver to a peer without ever blocking or growing past caps (F2).
 /// Returns false when the peer is over cap/closed and must be dropped.
@@ -382,6 +398,8 @@ async fn ws_handler(
 
 async fn peer_socket(socket: WebSocket, state: AppState, ip: IpAddr) {
     let (mut tx, mut rx) = socket.split();
+    let my_id = NEXT_PEER_ID.fetch_add(1, Ordering::Relaxed);
+    let killed = Arc::new(AtomicBool::new(false));
     let (out_tx, mut out_rx) = mpsc::channel::<String>(PEER_QUEUE_MSGS);
     let out_bytes = Arc::new(AtomicUsize::new(0));
     let pump_bytes = out_bytes.clone();
@@ -423,26 +441,58 @@ async fn peer_socket(socket: WebSocket, state: AppState, ip: IpAddr) {
                 &Peer {
                     tx: out_tx.clone(),
                     bytes: out_bytes.clone(),
+                    killed: killed.clone(),
+                    id: my_id,
                 },
                 line,
             )
         };
+        let join_deadline = tokio::time::Instant::now() + JOIN_TIMEOUT;
+        let mut last_seen = tokio::time::Instant::now();
+        let mut app_msgs: u32 = 0;
+        let mut app_bytes: usize = 0;
         loop {
-            // F10: a socket that never joins a room is squatting — drop it.
+            // F10: a socket that never joins a room is squatting — drop it
+            // (absolute deadline: dribbling frames does not extend it). After
+            // joining, silence longer than IDLE_TIMEOUT means the peer is
+            // gone (it no longer answers our pings).
             let msg = if my_cl.lock().unwrap().is_none() {
-                match tokio::time::timeout(JOIN_TIMEOUT, rx.next()).await {
+                match tokio::time::timeout_at(join_deadline, rx.next()).await {
                     Ok(m) => m,
                     Err(_) => break,
                 }
             } else {
-                rx.next().await
+                let idle_deadline = last_seen + IDLE_TIMEOUT;
+                tokio::select! {
+                    m = tokio::time::timeout_at(idle_deadline, rx.next()) => match m {
+                        Ok(m) => m,
+                        Err(_) => break,
+                    },
+                    _ = tokio::time::sleep(Duration::from_millis(500)) => {
+                        if killed.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        continue;
+                    }
+                }
             };
+            if killed.load(Ordering::SeqCst) {
+                break;
+            }
+            last_seen = tokio::time::Instant::now();
             let Some(Ok(msg)) = msg else { break };
             let line = match msg {
                 Message::Text(t) => t,
                 Message::Close(_) => break,
+                // pongs (and pings) already refreshed the idle clock
                 _ => continue,
             };
+            app_msgs = app_msgs.saturating_add(1);
+            app_bytes = app_bytes.saturating_add(line.len());
+            if app_msgs > MAX_APP_MSGS_PER_SOCKET || app_bytes > MAX_APP_BYTES_PER_SOCKET {
+                let _ = deliver_own(&now_line("error", "message budget exhausted"));
+                break;
+            }
             if line.len() > MAX_MSG {
                 if !deliver_own(&now_line("error", "message too large")) {
                     break;
@@ -498,7 +548,9 @@ async fn peer_socket(socket: WebSocket, state: AppState, ip: IpAddr) {
                         continue;
                     }
                     let r = reg.rooms.entry(room.to_string()).or_insert_with(|| {
-                        eprintln!("room open: {}…", &room[..room.len().min(8)]);
+                        // the room id is a passphrase-derived pseudonym: never
+                        // log it
+                        eprintln!("room open");
                         Room::new()
                     });
                     if r.full() {
@@ -521,6 +573,8 @@ async fn peer_socket(socket: WebSocket, state: AppState, ip: IpAddr) {
                     r.peers[slot] = Some(Peer {
                         tx: out_tx.clone(),
                         bytes: out_bytes.clone(),
+                        killed: killed.clone(),
+                        id: my_id,
                     });
                     r.last = Instant::now();
                     *me = Some((room.to_string(), slot));
@@ -574,7 +628,11 @@ async fn peer_socket(socket: WebSocket, state: AppState, ip: IpAddr) {
                         }
                     }
                     for i in over_cap {
-                        r.peers[i] = None;
+                        if let Some(p) = r.peers[i].take() {
+                            // mark first so the victim's own read loop exits
+                            // and closes its socket instead of lingering
+                            p.killed.store(true, Ordering::SeqCst);
+                        }
                         r.broadcast(&now_line("peer-left", ""));
                     }
                 }
@@ -603,10 +661,15 @@ async fn peer_socket(socket: WebSocket, state: AppState, ip: IpAddr) {
         reg.joins_by_ip.remove(&ip);
     }
     if let Some(r) = reg.rooms.get_mut(&room) {
-        if slot < r.peers.len() {
+        let ours = r
+            .peers
+            .get(slot)
+            .and_then(|p| p.as_ref())
+            .is_some_and(|p| p.id == my_id);
+        if ours && slot < r.peers.len() {
             r.peers[slot] = None;
+            r.broadcast(&now_line("peer-left", ""));
         }
-        r.broadcast(&now_line("peer-left", ""));
         if r.peers.iter().flatten().count() == 0 {
             reg.rooms.remove(&room);
         }
@@ -645,10 +708,29 @@ async fn main() {
             ""
         }
     );
+    // Docker stops containers with SIGTERM: finish in-flight upgrades instead
+    // of dropping every pairing on the floor.
+    let shutdown = async {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            let mut term = signal(SignalKind::terminate()).expect("sigterm handler");
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {},
+                _ = term.recv() => {},
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+        eprintln!("shutting down");
+    };
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
+    .with_graceful_shutdown(shutdown)
     .await
     .unwrap();
 }
@@ -891,6 +973,8 @@ mod tests {
             Peer {
                 tx,
                 bytes: Arc::new(AtomicUsize::new(queued_bytes)),
+                killed: Arc::new(AtomicBool::new(false)),
+                id: 1,
             },
             rx,
         )

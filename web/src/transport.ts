@@ -60,15 +60,30 @@ export class Transport {
   onClosed: (() => void) | null = null;
   private opened = false;
   private closed = false;
+  private disconnectTimer: number | null = null;
 
   private constructor(pc: RTCPeerConnection, private readonly channelCount: number) {
     this.pc = pc;
     pc.addEventListener('connectionstatechange', () => {
       // our own close() is teardown, not a drop the engine must hear about
       if (this.closed) return;
-      if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected' || pc.connectionState === 'closed') {
-        this.onClosed?.();
+      const state = pc.connectionState;
+      if (state === 'disconnected') {
+        // ICE recovers from brief blips on its own; only a lasting
+        // disconnect ends the session
+        if (this.disconnectTimer === null) {
+          this.disconnectTimer = setTimeout(() => {
+            this.disconnectTimer = null;
+            if (!this.closed && pc.connectionState === 'disconnected') this.onClosed?.();
+          }, 10_000);
+        }
+        return;
       }
+      if (this.disconnectTimer !== null) {
+        clearTimeout(this.disconnectTimer);
+        this.disconnectTimer = null;
+      }
+      if (state === 'failed' || state === 'closed') this.onClosed?.();
     });
   }
 

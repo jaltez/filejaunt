@@ -127,7 +127,8 @@ cd web && node build.mjs
 (reference app, one self-contained file), writes `dist/fj.js.sha256` and
 `dist/filejaunt.html.sha256` over the exact bytes, stamps the version and
 commit on the first line of both artifacts (`export const FJ_BUILD` in
-`fj.js`), and refuses a WASM build older than `crates/fj-wasm/src` or
-`crates/fj-protocol/src` (`FJ_ALLOW_STALE_WASM=1` overrides).
-`scripts/publish-app.sh` requires a clean tree and wasm-pack 0.15.1, prints
-both hashes and copies the sidecars next to `fj.js`.
+`fj.js`), pins the inlined script in the reference app's CSP by sha256 (no
+`'unsafe-inline'` for scripts), and refuses a WASM build older than
+`crates/fj-wasm/src` or `crates/fj-protocol/src` (`FJ_ALLOW_STALE_WASM=1`
+overrides). `scripts/publish-app.sh` requires a clean tree and wasm-pack
+0.15.1, prints both hashes and copies the sidecars next to `fj.js`.

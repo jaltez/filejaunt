@@ -79,7 +79,9 @@ pub fn human_error(code: &ErrorCode, msg: &str) {
 /// Peer-controlled strings (TEXT/ERROR payloads) must not carry terminal
 /// escape sequences: strip C0 controls and DEL before printing.
 pub fn sanitize(s: &str) -> String {
+    // Peer-controlled text never reaches the terminal with control
+    // characters: a newline could forge a "verified" line.
     s.chars()
-        .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
+        .map(|c| if c.is_control() { ' ' } else { c })
         .collect()
 }

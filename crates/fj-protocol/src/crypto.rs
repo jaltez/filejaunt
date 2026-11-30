@@ -112,6 +112,19 @@ pub fn derive_env_answer(root: &Key32, sid: &[u8; 16]) -> Key32 {
 const RECEIPT_PF_INFO: &[u8] = b"filejaunt/v1/receipt-pf";
 
 pub fn derive_receipt_pf(passphrase_canonical: &[u8], sid: &[u8; 16]) -> Key32 {
+    use argon2::{Algorithm, Argon2, Params, Version};
+    // N3: memory-hard, so a leaked receipt is not a fast offline verifier.
+    let params = Params::new(19456, 2, 1, None).expect("valid argon2 params");
+    let a2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+    let mut out = Zeroizing::new([0u8; 32]);
+    a2.hash_password_into(passphrase_canonical, sid, out.as_mut())
+        .expect("argon2 with valid params and 32-byte out cannot fail");
+    hkdf_derive(out.as_slice(), sid, RECEIPT_PF_INFO)
+}
+
+/// Pre-Argon2id derivation, accepted for receipts minted before the change
+/// (their `macpf` was an HKDF over the canonical passphrase).
+pub fn derive_receipt_pf_legacy(passphrase_canonical: &[u8], sid: &[u8; 16]) -> Key32 {
     hkdf_derive(passphrase_canonical, sid, RECEIPT_PF_INFO)
 }
 

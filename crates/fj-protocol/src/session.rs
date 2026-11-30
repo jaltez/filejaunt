@@ -334,7 +334,6 @@ pub struct Session {
     env_answer_sealed: bool,
     ctrl_seq: u32,
     phase: Phase,
-    helo_sent: bool,
     helo_received: bool,
     manifest_sent: bool,
     manifest: Option<Manifest>,
@@ -428,7 +427,8 @@ impl Session {
     ) -> Result<(Session, String)> {
         let env1 = Session::parse_envelope1(blob1_raw)?;
         let (sid, mode) = validate_env1(&env1)?;
-        let canonical = crate::pake::canonical_passphrase(passphrase);
+        limiter.check(&sid)?;
+        let canonical = Zeroizing::new(crate::pake::canonical_passphrase(passphrase));
         let mut s = Session::empty(
             Role::Responder,
             sid,
@@ -436,9 +436,16 @@ impl Session {
             mode == PairingMode::P3,
             &canonical,
         )?;
-        s.pair_respond(&env1).inspect_err(|_| {
-            let _ = limiter.record_failure(&sid);
-        })?;
+        s.channels = env1.ch.clamp(1, crate::CHANNELS_MAX);
+        if let Err(e) = s.pair_respond(&env1) {
+            if limiter.record_failure(&sid).is_err() {
+                return err(
+                    ErrorCode::SecAttemptLimit,
+                    "too many failed pairing attempts; refusing",
+                );
+            }
+            return Err(e);
+        }
         s.answer_sdp = answer_sdp.to_string();
         let blob2 = s.build_envelope2(mode)?;
         Ok((s, blob2))
@@ -455,7 +462,9 @@ impl Session {
         self.pair_finish(&env2.pake)?;
         if let Some(sdpe) = &env2.sdpe {
             let ct = crate::envelope::b64_decode(sdpe)?;
-            let k = self.k_root.as_ref().expect("k_root");
+            let Some(k) = self.k_root.as_ref() else {
+                return err(ErrorCode::ProtoMalformed, "keys not derived");
+            };
             self.answer_sdp =
                 crypto::decrypt_sdp(&crypto::derive_env_answer(k, &self.sid), "sdp-answer", &ct)
                     .map_err(|e| {
@@ -486,7 +495,9 @@ impl Session {
         if !self.private3 {
             return err(ErrorCode::ProtoMalformed, "session is not in private mode");
         }
-        let k = self.k_root.as_ref().expect("k_root");
+        let Some(k) = self.k_root.as_ref() else {
+            return err(ErrorCode::ProtoMalformed, "keys not derived");
+        };
         let ct = crypto::encrypt_sdp(
             &crypto::derive_env_offer(k, &self.sid),
             "sdp-offer",
@@ -513,7 +524,9 @@ impl Session {
                 crate::error::Error::new(ErrorCode::ProtoMalformed, format!("bad envelope-3: {e}"))
             })?;
         let ct = crate::envelope::b64_decode(&env3.sdpe)?;
-        let k = self.k_root.as_ref().expect("k_root");
+        let Some(k) = self.k_root.as_ref() else {
+            return err(ErrorCode::ProtoMalformed, "keys not derived");
+        };
         match crypto::decrypt_sdp(&crypto::derive_env_offer(k, &self.sid), "sdp-offer", &ct) {
             Ok(offer) => {
                 limiter.clear(&self.sid);
@@ -541,8 +554,13 @@ impl Session {
             );
         }
         self.ensure_role(Role::Responder)?;
+        if !self.private3 {
+            return err(ErrorCode::ProtoMalformed, "session is not in private mode");
+        }
         self.answer_sdp = answer_sdp.to_string();
-        let k = self.k_root.as_ref().expect("k_root");
+        let k = self.k_root.as_ref().ok_or_else(|| {
+            crate::error::Error::new(ErrorCode::ProtoMalformed, "keys not derived")
+        })?;
         let ct = crypto::encrypt_sdp(
             &crypto::derive_env_answer(k, &self.sid),
             "sdp-answer",
@@ -564,7 +582,9 @@ impl Session {
                 crate::error::Error::new(ErrorCode::ProtoMalformed, format!("bad envelope-4: {e}"))
             })?;
         let ct = crate::envelope::b64_decode(&env4.sdpe)?;
-        let k = self.k_root.as_ref().expect("k_root");
+        let Some(k) = self.k_root.as_ref() else {
+            return err(ErrorCode::ProtoMalformed, "keys not derived");
+        };
         self.answer_sdp =
             crypto::decrypt_sdp(&crypto::derive_env_answer(k, &self.sid), "sdp-answer", &ct)
                 .map_err(|e| {
@@ -618,6 +638,7 @@ impl Session {
         if sid != self.sid {
             return err(ErrorCode::ProtoMalformed, "resume sid mismatch");
         }
+        limiter.check(&sid)?;
         let Some(next_epoch) = self.epoch.checked_add(1) else {
             return err(ErrorCode::ProtoMalformed, "epoch exhausted");
         };
@@ -629,9 +650,15 @@ impl Session {
         self.private3 = matches!(mode, PairingMode::P3);
         self.reset_transport_state();
         self.passphrase = Zeroizing::new(crate::pake::canonical_passphrase(passphrase));
-        self.pair_respond(&env1).inspect_err(|_| {
-            let _ = limiter.record_failure(&sid);
-        })?;
+        if let Err(e) = self.pair_respond(&env1) {
+            if limiter.record_failure(&sid).is_err() {
+                return err(
+                    ErrorCode::SecAttemptLimit,
+                    "too many failed pairing attempts; refusing",
+                );
+            }
+            return Err(e);
+        }
         self.answer_sdp = answer_sdp.to_string();
         self.resumed = true;
         self.build_envelope2(mode)
@@ -801,8 +828,10 @@ impl Session {
     }
 
     fn send_helo(&mut self) -> Action {
-        let k = self.k_confirm.as_ref().expect("keys derived");
-        let fp = crypto::confirm_fp(k, &self.offer_sdp, &self.answer_sdp, &self.sid);
+        let Some(k) = self.k_confirm.as_ref().cloned() else {
+            return self.fail_action(ErrorCode::ProtoMalformed, "HELO before keys were derived");
+        };
+        let fp = crypto::confirm_fp(&k, &self.offer_sdp, &self.answer_sdp, &self.sid);
         let role_byte = match self.role {
             Role::Initiator => 0,
             Role::Responder => 1,
@@ -817,7 +846,9 @@ impl Session {
 
     fn send_manifest_action(&mut self) -> Vec<Action> {
         self.manifest_sent = true;
-        let manifest = self.manifest.clone().expect("initiator has manifest");
+        let Some(manifest) = self.manifest.clone() else {
+            return vec![];
+        };
         // record per-file gzip decisions from the manifest policy
         let mut actions: Vec<Action> = manifest_frames(&manifest)
             .into_iter()
@@ -828,14 +859,7 @@ impl Session {
         let empty: Vec<u16> = self
             .files
             .iter()
-            .filter(|f| {
-                self.manifest
-                    .as_ref()
-                    .unwrap()
-                    .file(f.id)
-                    .map(|e| e.chunks == 0)
-                    .unwrap_or(false)
-            })
+            .filter(|f| manifest.file(f.id).map(|e| e.chunks == 0).unwrap_or(false))
             .map(|f| f.id)
             .collect();
         for id in empty {
@@ -882,6 +906,11 @@ impl Session {
     }
 
     fn handle_frame(&mut self, frame: Frame) -> Result<Vec<Action>> {
+        // Terminal phases are absorbing: no frame (a replayed HELO above all)
+        // may revive or extend a finished/failed session.
+        if matches!(self.phase, Phase::Done | Phase::Failed) {
+            return Ok(vec![]);
+        }
         // First frame from the peer must be HELO.
         if !self.helo_received {
             let Frame::Hello {
@@ -934,12 +963,18 @@ impl Session {
             } => self.on_chunk(file, index, gzip, data),
             Frame::Bitmap { file, runs } => self.on_bitmap(file, runs),
             Frame::Pause { file } => {
-                self.set_paused(file, true);
-                Ok(vec![Action::SaveState])
+                if self.set_paused(file, true) {
+                    Ok(vec![Action::SaveState])
+                } else {
+                    Ok(vec![])
+                }
             }
             Frame::Resume { file } => {
-                self.set_paused(file, false);
-                Ok(vec![Action::SaveState])
+                if self.set_paused(file, false) {
+                    Ok(vec![Action::SaveState])
+                } else {
+                    Ok(vec![])
+                }
             }
             Frame::Cancel { file } => self.on_cancel(file),
             Frame::Receipt(r) => self.on_receipt(r),
@@ -960,7 +995,10 @@ impl Session {
             Role::Initiator => 1u8,
             Role::Responder => 0u8,
         };
-        let k = self.k_confirm.as_ref().expect("keys derived").clone();
+        let Some(k) = self.k_confirm.as_ref().cloned() else {
+            self.phase = Phase::Failed;
+            return Ok(self.fail_pair(ErrorCode::ProtoMalformed, "HELO before keys were derived"));
+        };
         let want = crypto::confirm_fp(&k, &self.offer_sdp, &self.answer_sdp, &self.sid);
         if version != PROTOCOL_VERSION || role != expect_role || !crypto::ct_eq(&fp, &want) {
             self.phase = Phase::Failed;
@@ -984,10 +1022,11 @@ impl Session {
     }
 
     fn fail_pair(&mut self, code: ErrorCode, msg: &str) -> Vec<Action> {
-        // Best-effort ERROR frame before failing (may fail itself if keys are
-        // unusable; then just Fail).
+        // Best-effort ERROR frame before failing. Callers set Phase::Failed
+        // first, so gate on the peer having keys (i.e. HELO exchanged) rather
+        // than on the phase. The ERROR may fail to encrypt; Fail still goes.
         let mut actions = Vec::new();
-        if self.k_tx.is_some() && self.phase != Phase::Failed {
+        if self.k_tx.is_some() && self.helo_received {
             actions.push(self.send(Frame::Error {
                 code: code.clone(),
                 msg: msg.to_string(),
@@ -1033,7 +1072,10 @@ impl Session {
             self.phase = Phase::Failed;
             return Ok(self.fail_pair(ErrorCode::ProtoMalformed, "MANIFEST sid/epoch mismatch"));
         }
-        m.validate()?;
+        if let Err(e) = m.validate() {
+            self.phase = Phase::Failed;
+            return Ok(self.fail_pair(e.code(), e.msg()));
+        }
         let Some(first) = m.files.first() else {
             self.phase = Phase::Failed;
             return Ok(self.fail_pair(ErrorCode::PathRejected, "empty manifest"));
@@ -1194,7 +1236,13 @@ impl Session {
         ) as usize;
         let wire_len = (crate::FRAME_HEADER_LEN + 11 + data.len() + 16) as u64;
         let raw = if gzip {
-            decompress_chunk(&data, expected)?
+            match decompress_chunk(&data, expected) {
+                Ok(d) => d,
+                Err(e) => {
+                    self.phase = Phase::Failed;
+                    return Ok(self.fail_pair(e.code(), e.msg()));
+                }
+            }
         } else {
             data
         };
@@ -1404,39 +1452,35 @@ impl Session {
             .file_mut(file)
             .expect("file state")
             .acked
-            .merge_runs(&runs);
-        let (acked_count, wire_bytes) = match merged {
-            Ok(_) => {
+            .merge_runs_counted(&runs);
+        let (acked_count, wire_bytes, added) = match merged {
+            Ok(added) => {
                 let f = self.file_mut(file).expect("file state");
                 // acked bits are covered too; new holes may sit before the
                 // cursor, so the plan rescans from the start
-                for (start, len) in f.acked.to_runs() {
-                    for i in start..start + len {
-                        if f.covered.set_counted(i) {
-                            f.covered_ones += 1;
-                        }
-                    }
-                }
+                f.covered_ones += f.covered.or_counted(&f.acked);
                 f.cursor = 0;
-                (f.acked.count_ones(), f.wire_bytes)
+                (f.acked.count_ones(), f.wire_bytes, added)
             }
             Err(e) => {
                 self.phase = Phase::Failed;
-                return Err(e);
+                return Ok(self.fail_pair(e.code(), e.msg()));
             }
         };
         // any acked chunk beyond what we sent this epoch is pre-resume progress
         self.resumed = true;
-        let mut actions = vec![
-            Action::Progress {
-                file,
-                done: acked_count.min(entry.chunks) * entry.chunk_size as u64,
-                total: entry.size,
-                wire_bytes,
-                resumed: true,
-            },
-            Action::SaveState,
-        ];
+        let mut actions = vec![Action::Progress {
+            file,
+            done: acked_count.min(entry.chunks) * entry.chunk_size as u64,
+            total: entry.size,
+            wire_bytes,
+            resumed: true,
+        }];
+        // duplicate BITMAPs (multi-channel, replays) cost nothing: no state
+        // change, no snapshot
+        if added > 0 {
+            actions.push(Action::SaveState);
+        }
         // R1(b): the receiver holds every chunk but we hold no receipt for
         // the file — its DONE, or the RECEIPT that DONE triggered, was lost
         // with the connection. Ask for the receipt again.
@@ -1557,11 +1601,9 @@ impl Session {
         }
         let use_gzip = self.file_gzip(file);
         let (data, gz) = if use_gzip {
-            let c = compress_chunk(bytes);
-            if c.len() < bytes.len() {
-                (c, true)
-            } else {
-                (bytes.to_vec(), false)
+            match compress_chunk(bytes) {
+                Some(c) if c.len() < bytes.len() => (c, true),
+                _ => (bytes.to_vec(), false),
             }
         } else {
             (bytes.to_vec(), false)
@@ -1631,7 +1673,7 @@ impl Session {
             let mut comp = 0usize;
             for s in samples {
                 raw += s.len();
-                comp += compress_chunk(s).len();
+                comp += compress_chunk(s).map_or(s.len(), |c| c.len());
             }
             (comp as f64) < 0.9 * raw as f64
         };
@@ -1797,7 +1839,8 @@ impl Session {
         vec![self.send(Frame::Resume { file }), Action::SaveState]
     }
 
-    fn set_paused(&mut self, file: u16, on: bool) {
+    fn set_paused(&mut self, file: u16, on: bool) -> bool {
+        let before = self.paused.len();
         if file == FILE_ALL {
             if on {
                 let ids: Vec<u16> = self.files.iter().map(|f| f.id).collect();
@@ -1810,6 +1853,7 @@ impl Session {
         } else {
             self.paused.remove(&file);
         }
+        self.paused.len() != before
     }
 
     /// Local cancel: clean close (SessionDone, no error). Emits CANCEL.
@@ -2213,9 +2257,11 @@ impl Session {
         }
         let mut header = [0u8; 12];
         header.copy_from_slice(&plain[..12]);
-        let key = self.k_tx.as_ref().expect("keys derived");
+        let Some(key) = self.k_tx.as_ref().cloned() else {
+            return err(ErrorCode::ProtoMalformed, "session not paired");
+        };
         let ct = crypto::encrypt_frame(
-            key,
+            &key,
             self.epoch,
             self.tx_dir(),
             counter,
@@ -2265,7 +2311,7 @@ impl Session {
         private3: bool,
         passphrase: &str,
     ) -> Result<Session> {
-        let canonical = crate::pake::canonical_passphrase(passphrase);
+        let canonical = Zeroizing::new(crate::pake::canonical_passphrase(passphrase));
         Ok(Session {
             role,
             sid,
@@ -2273,7 +2319,7 @@ impl Session {
             private3,
             channels: 1,
             chunk_size: crate::CHUNK_SIZE_DEFAULT,
-            passphrase: Zeroizing::new(canonical),
+            passphrase: canonical,
             k_root: None,
             k_tx: None,
             k_rx: None,
@@ -2291,7 +2337,6 @@ impl Session {
             env_answer_sealed: false,
             ctrl_seq: 0,
             phase: Phase::Paired,
-            helo_sent: false,
             helo_received: false,
             manifest_sent: false,
             manifest: None,
@@ -2355,6 +2400,11 @@ impl Session {
     }
 
     fn derive_keys(&mut self, secret: &[u8]) {
+        // F1: a (re-)pairing derives a fresh K_root; the one-shot envelope
+        // guards arm only here. A pairing that fails before new keys exist
+        // can therefore never fall back to the previous pairing's keys.
+        self.env_offer_sealed = false;
+        self.env_answer_sealed = false;
         let root = crypto::derive_root(secret, &self.sid);
         let k_tx = crypto::derive_dir_key(&root, &self.sid, self.tx_dir(), self.epoch);
         let k_rx = crypto::derive_dir_key(&root, &self.sid, self.rx_dir(), self.epoch);
@@ -2402,12 +2452,23 @@ impl Session {
             return err(ErrorCode::ProtoMalformed, "pairing not started");
         }
         let sdpe = if mode == PairingMode::P2 {
-            let k = self.k_root.as_ref().expect("k_root");
+            // F1: the answer subkey seals exactly one SDP per pairing; a
+            // second call would reuse the GCM key+nonce.
+            if self.env_answer_sealed {
+                return err(
+                    ErrorCode::SecPakeFailed,
+                    "envelope key already used for this pairing",
+                );
+            }
+            let k = self.k_root.as_ref().ok_or_else(|| {
+                crate::error::Error::new(ErrorCode::ProtoMalformed, "keys not derived")
+            })?;
             let ct = crypto::encrypt_sdp(
                 &crypto::derive_env_answer(k, &self.sid),
                 "sdp-answer",
                 &self.answer_sdp,
             );
+            self.env_answer_sealed = true;
             Some(crate::envelope::b64(&ct))
         } else {
             None
@@ -2433,12 +2494,7 @@ impl Session {
     fn reset_transport_state(&mut self) {
         self.tx_counter = 0;
         self.rx_counter = 0;
-        // F1: re-pairing derives a fresh K_root; the one-shot envelope
-        // guards arm again for the new pairing.
-        self.env_offer_sealed = false;
-        self.env_answer_sealed = false;
         self.ctrl_seq = 0;
-        self.helo_sent = false;
         self.helo_received = false;
         self.chunks_since_save = 0;
         self.hashers.clear();
@@ -2449,14 +2505,7 @@ impl Session {
             f.sent = Bitmap::new(f.sent.len());
             f.cursor = 0; // rescan from the start of this epoch's plan
             f.covered = Bitmap::new(f.acked.len());
-            f.covered_ones = 0;
-            for (start, len) in f.acked.to_runs() {
-                for i in start..start + len {
-                    if f.covered.set_counted(i) {
-                        f.covered_ones += 1;
-                    }
-                }
-            }
+            f.covered_ones = f.covered.or_counted(&f.acked);
             f.done_sent = f.file_done;
             f.done_claimed = f.done_claimed || f.file_done;
             // nothing was sent in this epoch yet: verified files re-send
@@ -2548,7 +2597,6 @@ impl Session {
             env_answer_sealed: false,
             ctrl_seq: snap.ctrl_seq,
             phase: Phase::Paired,
-            helo_sent: false,
             helo_received: false,
             manifest_sent: false,
             manifest: None,
@@ -2575,13 +2623,21 @@ impl Session {
         }
         for fs in snap.files {
             if let Some(f) = s.files.iter_mut().find(|f| f.id == fs.id) {
+                let want = f.have.len();
                 let to_bitmap = |b: &BitmapJson| {
-                    b.to_bitmap().map_err(|e| {
+                    let bitmap = b.to_bitmap().map_err(|e| {
                         crate::error::Error::new(
                             ErrorCode::StorageFailed,
                             format!("bad snapshot bitmap: {e}"),
                         )
-                    })
+                    })?;
+                    if bitmap.len() != want {
+                        return Err(crate::error::Error::new(
+                            ErrorCode::StorageFailed,
+                            "snapshot bitmap length does not match the manifest",
+                        ));
+                    }
+                    Ok(bitmap)
                 };
                 if let Some(b) = &fs.sent {
                     f.sent = to_bitmap(b)?;
@@ -2767,17 +2823,17 @@ impl Drop for Session {
 /// gzip-compress `data` and return the compressed length (probe helper for
 /// the "auto" policy).
 pub fn gzip_probe_bytes(data: &[u8]) -> usize {
-    compress_chunk(data).len()
+    compress_chunk(data).map_or(data.len(), |c| c.len())
 }
 
-/// gzip a chunk (level 6, rust_backend).
-fn compress_chunk(data: &[u8]) -> Vec<u8> {
+/// gzip a chunk (level 6, rust_backend). `None` when compression failed:
+/// the caller ships the chunk raw instead of corrupt gzip bytes.
+fn compress_chunk(data: &[u8]) -> Option<Vec<u8>> {
     use flate2::read::GzEncoder;
     use std::io::Read;
     let mut enc = GzEncoder::new(data, flate2::Compression::default());
     let mut out = Vec::new();
-    let _ = enc.read_to_end(&mut out);
-    out
+    enc.read_to_end(&mut out).ok().map(|_| out)
 }
 
 /// gunzip a chunk with a hard output cap; PROTO_MALFORMED on bombs.

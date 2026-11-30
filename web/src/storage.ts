@@ -23,6 +23,8 @@ export interface StoredFile {
   name: string;
   path: string;
   size: number;
+  /** Negotiated chunk size; memory-mode verification reads by it. */
+  chunkSize: number;
 }
 
 // Minimal structural types for OPFS/FSA handles (lib.dom coverage varies).
@@ -131,7 +133,7 @@ class DirSink implements Sink {
 
 class MemorySink implements Sink {
   private parts: (Bytes | undefined)[] = [];
-  constructor(readonly entry: StoredFile) {}
+  constructor(private readonly stored: StoredFile) {}
 
   async writeChunk(index: number, _chunkSize: number, data: Bytes): Promise<void> {
     this.parts[index] = data;
@@ -146,7 +148,7 @@ class MemorySink implements Sink {
   }
 
   async readSlice(offset: number, length: number): Promise<Bytes> {
-    const chunkSize = 16384;
+    const chunkSize = this.stored.chunkSize || 16384;
     let out = newBytes(0);
     let o = 0;
     for (let i = Math.floor(offset / chunkSize); i * chunkSize < offset + length; i++) {

@@ -145,11 +145,23 @@ emit(
 // 2. Example app: IIFE inlined into the reference HTML. The identity is an
 //    HTML comment ahead of the doctype (comments there keep standards mode).
 const example = await build({ ...shared, entryPoints: [join(here, 'src/main.ts')], format: 'iife' });
-const js = example.outputFiles[0].text.replace(/<\/script>/g, '<\\/script>');
-const html = readFileSync(join(here, 'index.html'), 'utf8').replace(
-  '<!--FJ_SCRIPT-->',
-  () => `<script type="module">\n${js}\n</script>`,
-);
+const js = example.outputFiles[0].text.replace(/<\/script/gi, '<\\/script');
+// CSP: the only script is this inline module, pinned by its hash (no
+// 'unsafe-inline'); wasm needs 'wasm-unsafe-eval'; styles stay inline.
+const scriptText = `\n${js}\n`;
+const scriptHash = 'sha256-' + createHash('sha256').update(scriptText).digest('base64');
+const csp =
+  `default-src 'none'; script-src '${scriptHash}' 'wasm-unsafe-eval'; ` +
+  "style-src 'unsafe-inline'; img-src data:; media-src blob:; base-uri 'none'; form-action 'none'";
+const html = readFileSync(join(here, 'index.html'), 'utf8')
+  .replace(
+    '<!--FJ_SCRIPT-->',
+    () => `<script type="module">${scriptText}</script>`,
+  )
+  .replace(
+    /<meta http-equiv="Content-Security-Policy"[^>]*>/,
+    () => `<meta http-equiv="Content-Security-Policy" content="${csp}">`,
+  );
 emit('filejaunt.html', `<!-- filejaunt ${identity} -->\n${html}`);
 
 console.log(`identity: ${identity}`);

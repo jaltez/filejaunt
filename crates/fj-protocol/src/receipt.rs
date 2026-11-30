@@ -144,16 +144,33 @@ impl Receipt {
         if p1.len() != crate::pake::PAKE_MSG_LEN || p2.len() != crate::pake::PAKE_MSG_LEN {
             return false;
         }
-        let canon = crate::pake::canonical_passphrase(passphrase);
-        let k_pf = crypto::derive_receipt_pf(canon.as_bytes(), &sid);
-        let expect = receipt_mac_pf(
-            &k_pf,
-            self.file,
-            &self.sha256.to_lowercase(),
-            self.bytes,
-            self.ts,
-        );
-        crypto::ct_eq(expect.as_bytes(), self.macpf.as_bytes())
+        let mut canon = crate::pake::canonical_passphrase(passphrase);
+        let mac = {
+            let k_pf = crypto::derive_receipt_pf(canon.as_bytes(), &sid);
+            receipt_mac_pf(
+                &k_pf,
+                self.file,
+                &self.sha256.to_lowercase(),
+                self.bytes,
+                self.ts,
+            )
+        };
+        let ok = crypto::ct_eq(mac.as_bytes(), self.macpf.as_bytes());
+        // receipts minted before the memory-hard K_pf still verify
+        let ok = ok || {
+            let k_old = crypto::derive_receipt_pf_legacy(canon.as_bytes(), &sid);
+            let mac = receipt_mac_pf(
+                &k_old,
+                self.file,
+                &self.sha256.to_lowercase(),
+                self.bytes,
+                self.ts,
+            );
+            crypto::ct_eq(mac.as_bytes(), self.macpf.as_bytes())
+        };
+        use zeroize::Zeroize;
+        canon.zeroize();
+        ok
     }
 
     /// SHA-256 of the receipt file bytes (integrity id for humans).
