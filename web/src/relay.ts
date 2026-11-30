@@ -1,8 +1,11 @@
 // Signaling-relay transport for the pairing blobs (Wormhole-style):
 // both peers derive the same room id from the passphrase (wasm
-// roomFromPassphrase) and exchange the opaque blobs through a self-hosted
-// fj-relay (crates/fj-relay). The relay sees the room id and ciphertext
-// only — never the passphrase, keys or SDP in clear.
+// roomFromPassphrase) and exchange the pairing blobs through a self-hosted
+// fj-relay (crates/fj-relay). The relay sees the room id and the blobs,
+// nothing else — never the passphrase or keys. The offer SDP travels in
+// clear inside blob-1 of the default p2 mode (blob-2's answer is
+// encrypted); only privatePairing (p3) keeps every SDP under PAKE-derived
+// encryption. Transfer frames never cross the relay.
 //
 // Wire protocol (JSON text frames):
 //   → {"t":"join","room":"<hex8>"}   ← {"t":"joined"} | {"t":"peer-joined"}

@@ -54,6 +54,7 @@ export interface PathInfo {
 
 export class Transport {
   readonly pc: RTCPeerConnection;
+  /** Channels by index (`fj-<n>`); a hole is an index not announced yet. */
   channels: RTCDataChannel[] = [];
   onFrame: ((bytes: Uint8Array) => void) | null = null;
   onFirstOpen: (() => void) | null = null;
@@ -61,6 +62,7 @@ export class Transport {
   private opened = false;
   private closed = false;
   private disconnectTimer: number | null = null;
+  private readonly taken = new Set<number>();
 
   private constructor(pc: RTCPeerConnection, private readonly channelCount: number) {
     this.pc = pc;
@@ -94,6 +96,8 @@ export class Transport {
       const t = new Transport(pc, channels);
       for (let i = 0; i < channels; i++) {
         const ch = pc.createDataChannel(`fj-${i}`, { ordered: true });
+        t.channels[i] = ch;
+        t.taken.add(i);
         t.wire(ch);
       }
       const offer = await pc.createOffer();
@@ -106,12 +110,15 @@ export class Transport {
     }
   }
 
-  /** Receiver side: apply the offer, answer, gather. Channels arrive inbound. */
-  static async answerer(cfg: IceConfig, offerSdp: string): Promise<Transport> {
+  /** Receiver side: apply the offer, answer, gather. Channels arrive
+   *  inbound and are admitted by label (see `channelIndex`): anything but a
+   *  canonical `fj-<n>` below the announced count, each index once, is
+   *  closed and never wired — parity with crates/fj-webrtc/src/peer.rs. */
+  static async answerer(cfg: IceConfig, offerSdp: string, channels: number): Promise<Transport> {
     const pc = new RTCPeerConnection(rtcConfig(cfg));
     try {
-      const t = new Transport(pc, 1);
-      pc.ondatachannel = (e) => t.wire(e.channel);
+      const t = new Transport(pc, channels);
+      pc.ondatachannel = (e) => t.admit(e.channel);
       await pc.setRemoteDescription({ type: 'offer', sdp: offerSdp });
       const answer = await pc.createAnswer();
       await pc.setLocalDescription(answer);
@@ -123,6 +130,17 @@ export class Transport {
     }
   }
 
+  private admit(ch: RTCDataChannel): void {
+    const idx = channelIndex(ch.label, this.channelCount);
+    if (idx === null || this.taken.has(idx)) {
+      rejectChannel(ch);
+      return;
+    }
+    this.taken.add(idx);
+    this.channels[idx] = ch;
+    this.wire(ch);
+  }
+
   get offerSdp(): string {
     return this.pc.localDescription?.sdp ?? '';
   }
@@ -132,7 +150,6 @@ export class Transport {
   }
 
   private wire(ch: RTCDataChannel): void {
-    this.channels.push(ch);
     ch.binaryType = 'arraybuffer';
     ch.bufferedAmountLowThreshold = BACKPRESSURE_LOW;
     ch.onopen = () => {
@@ -171,8 +188,15 @@ export class Transport {
   }
 
   private ch(i: number): RTCDataChannel | null {
-    if (!this.channels.length) return null;
-    return this.channels[i % this.channels.length];
+    const n = this.channels.length;
+    if (!n) return null;
+    // the requested index, else the next announced one: inbound channels
+    // need not arrive in index order
+    for (let k = 0; k < n; k++) {
+      const ch = this.channels[(i + k) % n];
+      if (ch) return ch;
+    }
+    return null;
   }
 
   /** Send honoring backpressure; throws when the channel is gone. */
@@ -194,7 +218,7 @@ export class Transport {
   /** Send on every currently-open channel (open-time announcements). */
   sendAll(bytes: Uint8Array<ArrayBuffer>): void {
     for (const ch of this.channels) {
-      if (ch.readyState === 'open') ch.send(bytes);
+      if (ch && ch.readyState === 'open') ch.send(bytes);
     }
   }
 
@@ -241,6 +265,31 @@ export class Transport {
   }
 }
 
+/** Parse a data channel label the peer announced. Only exactly `fj-<n>` with
+ *  a canonical decimal `n` (`0`..`expected - 1`: no sign, no leading zero,
+ *  no whitespace) is accepted. */
+function channelIndex(label: string, expected: number): number | null {
+  const m = /^fj-(0|[1-9][0-9]*)$/.exec(label);
+  if (!m) return null;
+  const n = Number(m[1]);
+  return Number.isSafeInteger(n) && n < expected ? n : null;
+}
+
+/** Close a channel the peer announced with an unexpected label or a
+ *  duplicate index. It is closed again once open: a channel that has not
+ *  opened yet has no stream to reset. */
+function rejectChannel(ch: RTCDataChannel): void {
+  const shut = () => {
+    try {
+      ch.close();
+    } catch {
+      /* already closed */
+    }
+  };
+  ch.addEventListener('open', shut, { once: true });
+  shut();
+}
+
 // ---------------------------------------------------------------------------
 // NAT doctor: two independent STUN probes, compare srflx ip:port.
 // ---------------------------------------------------------------------------
@@ -253,25 +302,28 @@ export interface DoctorResult {
 
 async function srflxProbe(url: string, timeoutMs: number): Promise<string[]> {
   const pc = new RTCPeerConnection({ iceServers: [{ urls: [url] }] });
-  pc.createDataChannel('fj-doctor');
   const found: string[] = [];
   const { promise, resolve } = Promise.withResolvers<void>();
   const timer = setTimeout(resolve, timeoutMs);
-  pc.addEventListener('icecandidate', (e) => {
-    if (!e.candidate) {
-      resolve();
-      return;
-    }
-    if (e.candidate.type === 'srflx' && e.candidate.component === 'rtp') {
-      found.push(`${e.candidate.address}:${e.candidate.port}`);
-    }
-  });
-  const offer = await pc.createOffer();
-  await pc.setLocalDescription(offer);
-  await promise;
-  clearTimeout(timer);
-  pc.close();
-  return found;
+  try {
+    pc.createDataChannel('fj-doctor');
+    pc.addEventListener('icecandidate', (e) => {
+      if (!e.candidate) {
+        resolve();
+        return;
+      }
+      if (e.candidate.type === 'srflx' && e.candidate.component === 'rtp') {
+        found.push(`${e.candidate.address}:${e.candidate.port}`);
+      }
+    });
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    await promise;
+    return found;
+  } finally {
+    clearTimeout(timer);
+    pc.close(); // also on a failed offer: the probe must not outlive itself
+  }
 }
 
 export async function doctorProbe(urls: string[]): Promise<DoctorResult> {

@@ -1,5 +1,17 @@
 // Minimal DOM helpers: logging, pairing step text, badge, file lists.
 
+/** Lines a log element keeps. The reference app writes a line per event
+ *  (progress included): a long live share must not grow the DOM forever. */
+const MAX_LOG_LINES = 300;
+const logLines: string[] = [];
+const textLines: string[] = [];
+
+function appendCapped(el: HTMLElement, lines: string[], line: string): void {
+  lines.push(line);
+  if (lines.length > MAX_LOG_LINES) lines.splice(0, lines.length - MAX_LOG_LINES);
+  el.textContent = `${lines.join('\n')}\n`;
+}
+
 export function qs<T extends HTMLElement>(sel: string): T {
   const el = document.querySelector<T>(sel);
   if (!el) throw new Error(`missing element ${sel}`);
@@ -7,9 +19,9 @@ export function qs<T extends HTMLElement>(sel: string): T {
 }
 
 export function log(line: string): void {
-  const el = qs<HTMLElement>('#log');
   const stamp = new Date().toISOString().slice(11, 23);
-  el.textContent += `[${stamp}] ${line}\n`;
+  const el = qs<HTMLElement>('#log');
+  appendCapped(el, logLines, `[${stamp}] ${line}`);
   el.scrollTop = el.scrollHeight;
 }
 
@@ -97,6 +109,5 @@ export function clearDownloads(): void {
 }
 
 export function appendText(text: string): void {
-  const el = qs<HTMLElement>('#text-log');
-  el.textContent += text + '\n';
+  appendCapped(qs<HTMLElement>('#text-log'), textLines, text);
 }

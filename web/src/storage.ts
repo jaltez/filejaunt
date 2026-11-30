@@ -1,6 +1,8 @@
 // Receiver-side storage. Preferred: a picked File System Access directory;
 // else OPFS (origin-private, survives reloads — required for resume); else an
-// in-memory map finalized through an <a download> blob URL.
+// in-memory map finalized through an <a download> blob URL. Unverified bytes
+// always land in `<name>.fjpart`; the final name is taken only once the
+// whole-file hash verified.
 
 // Bytes backed by a plain ArrayBuffer (DOM BufferSource-compatible).
 export type Bytes = Uint8Array<ArrayBuffer>;
@@ -11,6 +13,12 @@ export interface Sink {
    *  awaited before any snapshot claiming these chunks exists on disk. */
   flush(): Promise<void>;
   close(): Promise<void>;
+  /** The final hash verified: the file takes its final name. Call after
+   *  close(); a no-op for a sink that was never staged. */
+  commit(): Promise<void>;
+  /** Unverified bytes must not outlive the session (abort): drop whatever
+   *  this sink staged. A verified file is never touched. */
+  discard(): Promise<void>;
   /** Read a bounded range (streaming verification; never load whole files). */
   readSlice(offset: number, length: number): Promise<Bytes>;
   /** Disk-backed file/blob for the download link (no full read into RAM). */
@@ -25,6 +33,9 @@ export interface StoredFile {
   size: number;
   /** Negotiated chunk size; memory-mode verification reads by it. */
   chunkSize: number;
+  /** The core already verified this file (a resume): open it under its
+   *  final name instead of staging a new `.fjpart`. */
+  verified?: boolean;
 }
 
 // Minimal structural types for OPFS/FSA handles (lib.dom coverage varies).
@@ -33,18 +44,23 @@ export interface FjDirHandle {
   name: string;
   getDirectoryHandle(name: string, opts?: { create?: boolean }): Promise<FjDirHandle>;
   getFileHandle(name: string, opts?: { create?: boolean }): Promise<FjFileHandle>;
+  removeEntry(name: string, opts?: { recursive?: boolean }): Promise<void>;
 }
 export interface FjFileHandle {
   kind: 'file';
   name: string;
   createWritable(opts?: { keepExistingData?: boolean }): Promise<FjWritable>;
   getFile(): Promise<File>;
+  /** Rename inside the parent directory (Chromium >= 129); absent where
+   *  the final name must be written from the staged bytes instead. */
+  move?(newName: string): Promise<void>;
 }
 export interface FjWritable {
   write(
     opts:
       | { type: 'write'; position: number; data: BufferSource }
-      | { type: 'truncate'; size: number },
+      | { type: 'truncate'; size: number }
+      | Blob,
   ): Promise<void>;
   close(): Promise<void>;
 }
@@ -58,6 +74,9 @@ export interface ReceiveCheck {
 }
 
 const FLUSH_CHUNKS = 128;
+/** Staging suffix of a file whose hash has not verified yet. Reserved by
+ *  fj-protocol: no manifest may carry a name ending in it. */
+export const PART_SUFFIX = '.fjpart';
 
 /** Manifest-style entry to its path relative to the picked directory. */
 function target(e: { name: string; path: string }): string {
@@ -68,15 +87,32 @@ function newBytes(n: number): Bytes {
   return new Uint8Array(new ArrayBuffer(n));
 }
 
+/**
+ * File System Access / OPFS sink. Unverified bytes go to `<name>.fjpart`
+ * and the final name is taken only in commit() — a rename where the browser
+ * supports it, else a copy of the staged bytes — so an interrupted, failed
+ * or refused session never leaves a partial or wrong file under the name
+ * the user expects. A resumed file reopens its `.fjpart` in place;
+ * `staged` false is a sink over an already-verified file (resume: its
+ * download link), which commit/discard never touch.
+ */
 class DirSink implements Sink {
   private writable: FjWritable | null = null;
   private sinceFlush = 0;
   private initialized = false;
+  /** The file backing the sink right now: the `.fjpart` while staged. */
+  private file: FjFileHandle;
+
   constructor(
-    private readonly file: FjFileHandle,
+    private readonly dir: FjDirHandle,
+    file: FjFileHandle,
+    private readonly name: string,
     private readonly label: string,
     private readonly size: number,
-  ) {}
+    private staged: boolean,
+  ) {
+    this.file = file;
+  }
 
   private async w(): Promise<FjWritable> {
     if (!this.writable) {
@@ -114,6 +150,35 @@ class DirSink implements Sink {
     await this.flush();
   }
 
+  async commit(): Promise<void> {
+    if (!this.staged) return;
+    await this.flush();
+    const part = this.file;
+    if (part.move) {
+      // one rename: the final name never holds a partial byte
+      await part.move(this.name);
+    } else {
+      // no rename here: the staged bytes are copied over the final name
+      // (streamed, never in RAM as a whole), then the staging file goes
+      const out = await this.dir.getFileHandle(this.name, { create: true });
+      const w = await out.createWritable();
+      await w.write(await part.getFile());
+      await w.close();
+      await this.dir.removeEntry(part.name).catch(() => {});
+    }
+    this.file = await this.dir.getFileHandle(this.name);
+    this.staged = false;
+  }
+
+  async discard(): Promise<void> {
+    if (!this.staged) return;
+    this.staged = false;
+    this.writable = null;
+    await this.dir.removeEntry(this.file.name).catch((e) => {
+      if ((e as DOMException)?.name !== 'NotFoundError') throw e;
+    });
+  }
+
   async readSlice(offset: number, length: number): Promise<Bytes> {
     const f = await this.file.getFile();
     const end = Math.min(offset + length, f.size);
@@ -145,6 +210,14 @@ class MemorySink implements Sink {
 
   async close(): Promise<void> {
     /* nothing to flush */
+  }
+
+  async commit(): Promise<void> {
+    /* the parts are the file */
+  }
+
+  async discard(): Promise<void> {
+    this.parts = [];
   }
 
   async readSlice(offset: number, length: number): Promise<Bytes> {
@@ -211,10 +284,13 @@ export class ReceiverStore {
         d = await d.getDirectoryHandle(part, { create: true });
       }
     }
-    const fh = await d.getFileHandle(entry.name, { create: true });
     const where = this.mode === 'opfs' ? `private storage: filejaunt-${this.sid}/` : '';
+    const label = `${where}${target(entry)}`;
     this.written.add(target(entry));
-    return new DirSink(fh, `${where}${target(entry)}`, entry.size);
+    if (entry.verified) {
+      return new DirSink(d, await d.getFileHandle(entry.name, { create: true }), entry.name, label, entry.size, false);
+    }
+    return new DirSink(d, await d.getFileHandle(entry.name + PART_SUFFIX, { create: true }), entry.name, label, entry.size, true);
   }
 
   /** True once this session wrote the target, or the host consented to it. */
@@ -228,8 +304,10 @@ export class ReceiverStore {
   }
 
   /** Folder mode only: which of `entries` would overwrite what is already
-   *  there, and which are hidden. Private storage (OPFS/memory) is this
-   *  origin's own: it never prompts, so there is nothing to inspect. */
+   *  there, and which are hidden. A leftover `<name>.fjpart` of an earlier,
+   *  interrupted attempt counts as a collision too: it is about to be
+   *  replaced. Private storage (OPFS/memory) is this origin's own: it never
+   *  prompts, so there is nothing to inspect. */
   async inspect(entries: { name: string; path: string }[]): Promise<ReceiveCheck> {
     const collisions: string[] = [];
     const hidden: string[] = [];
@@ -239,19 +317,36 @@ export class ReceiverStore {
       if (e.name.startsWith('.') || e.path.split('/').some((p) => p.startsWith('.'))) hidden.push(rel);
       let d = this.dir;
       try {
-        // no create: a missing folder or file throws NotFoundError — the
-        // target is free
+        // no create: a missing folder throws NotFoundError — nothing of
+        // this entry can be there
         for (const part of e.path.split('/').filter(Boolean)) d = await d.getDirectoryHandle(part);
-        await d.getFileHandle(e.name);
       } catch (err) {
         const name = (err as DOMException)?.name;
         if (name === 'NotFoundError') continue;
-        // a folder squatting on the file's name (TypeMismatchError) makes
-        // the write fail: count it; a lost permission or anything else
-        // cannot be judged here, so the check refuses to vouch for it
+        // a file squatting on a folder's name (TypeMismatchError) makes the
+        // write fail: count it; a lost permission or anything else cannot be
+        // judged here, so the check refuses to vouch for it
         if (name !== 'TypeMismatchError') throw err;
+        collisions.push(rel);
+        continue;
       }
-      collisions.push(rel);
+      // what is there gets replaced: the final name, or only the staging
+      // file an interrupted attempt left behind (reported by its own name)
+      const occupied: string[] = [];
+      for (const candidate of [e.name, e.name + PART_SUFFIX]) {
+        try {
+          await d.getFileHandle(candidate);
+          occupied.push(candidate);
+        } catch (err) {
+          const name = (err as DOMException)?.name;
+          if (name === 'NotFoundError') continue;
+          // a folder squatting on the file's name makes the write fail: it
+          // counts as a collision too
+          if (name !== 'TypeMismatchError') throw err;
+          occupied.push(candidate);
+        }
+      }
+      if (occupied.length) collisions.push(e.path ? `${e.path}/${occupied[0]}` : occupied[0]);
     }
     return { collisions, hidden };
   }

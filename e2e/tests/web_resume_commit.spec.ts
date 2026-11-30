@@ -4,7 +4,9 @@
 // hash. Two files whose sizes put the receiver's 128-chunk commits out of
 // step with the core's 256-chunk snapshot cadence: interrupt once the second
 // file is under way, reload, and check that every chunk the stored snapshot
-// claims is really on disk — then resume and verify both files.
+// claims is really on disk — then resume and verify both files. The partial
+// file must be staged as `<name>.fjpart` (never its final name) and take
+// that name only once it verified.
 import { test, expect } from '@playwright/test';
 import {
   attachRandomFiles,
@@ -75,9 +77,11 @@ test('two files: reload mid-transfer keeps the snapshot in step with disk, resum
     .toBe(1);
   await receiver.reload();
 
-  // the first file is complete and committed; the second is partial
+  // the first file verified: it sits under its final name. The second is
+  // partial: staged as `.fjpart`, never under the name the user expects
   const dir = `filejaunt-${sid}`;
   expect(sha256Hex((await opfsRead(receiver, `${dir}/first-odd.bin`))!)).toBe(shaA);
+  expect(await opfsRead(receiver, `${dir}/${SECOND.name}`)).toBeNull();
 
   const record = JSON.parse((await idbGet(receiver, sid)) ?? 'null') as { snapshot: string } | null;
   expect(record?.snapshot, 'snapshot of the interrupted session').toBeTruthy();
@@ -87,7 +91,7 @@ test('two files: reload mid-transfer keeps the snapshot in step with disk, resum
   // boundary (128 chunks), and its bytes must be on disk, not lost with the page
   const lastHave = second.have.runs.reduce((m, [start, len]) => Math.max(m, start + len - 1), -1);
   expect(lastHave).toBeGreaterThan(128);
-  const disk = (await opfsRead(receiver, `${dir}/${SECOND.name}`))!;
+  const disk = (await opfsRead(receiver, `${dir}/${SECOND.name}.fjpart`))!;
   const expected = prngFill(SECOND.seed, SECOND.size);
   for (const index of [0, 127, 128, lastHave - 1, lastHave]) {
     const got = disk.subarray(index * CHUNK, index * CHUNK + CHUNK);
@@ -106,6 +110,9 @@ test('two files: reload mid-transfer keeps the snapshot in step with disk, resum
 
   await expectVerifiedFile(receiver, 0, shaA, 300_000);
   await expectVerifiedFile(receiver, 1, shaB, 300_000);
+  // verified: the staging file became the final one
+  expect(await opfsRead(receiver, `${dir}/${SECOND.name}.fjpart`)).toBeNull();
+  expect(sha256Hex((await opfsRead(receiver, `${dir}/${SECOND.name}`))!)).toBe(shaB);
   const hook = await fj(receiver);
   expect(hook.resumedChunks).toBeGreaterThan(0);
   expect(hook.files[0].sha256).toBe(shaA);

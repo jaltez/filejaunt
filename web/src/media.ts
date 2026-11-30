@@ -111,6 +111,26 @@ export class StreamPlayer {
     return this.enabled && !this.failed;
   }
 
+  /** Session teardown (reset, failure, destroy): release the MediaSource
+   *  and its object URL. Playback of a finished stream ends with its
+   *  session; an element the player never took over is left alone. */
+  dispose(): void {
+    this.failed = true;
+    this.enabled = false;
+    this.queue = [];
+    this.head = [];
+    this.headParts.clear();
+    this.sb = null;
+    this.ms = null;
+    if (this.url) {
+      URL.revokeObjectURL(this.url);
+      this.url = '';
+      this.video.removeAttribute('src');
+      this.video.load();
+    }
+    this.video.classList.add('hide');
+  }
+
   private disable(): void {
     if (this.failed) return;
     this.failed = true;

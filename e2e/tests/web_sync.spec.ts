@@ -1,7 +1,8 @@
 // Live folder sync (M4): re-picking the same folder after edits propagates
 // them — edited file re-verifies with new bytes (supersede), a new file
-// arrives, and a deleted file is marked "removed on the sender" while the
-// receiver keeps its copy. The live session survives all of it.
+// arrives, a deleted file is marked "removed on the sender" while the
+// receiver keeps its copy, and a deleted-then-recreated path supersedes its
+// retired id. The live session survives all of it.
 import { test, expect, type Page } from '@playwright/test';
 import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -124,6 +125,21 @@ test('live folder sync: edit, add, delete propagate while the share stays open',
     await expectVerifiedByName(receiver, 'c.txt', shaEmpty);
     await expect(receiver.locator('#files li', { hasText: 'c.txt' })).toHaveCount(1);
     expect((await opfsBytes(receiver, sid, 'syncroot/c.txt')).length).toBe(0);
+
+    // a removed path that comes back takes over its retired id (supersedes):
+    // the manifest refuses two live entries with the same name, so a plain
+    // append would be rejected and the file would never sync again
+    await rm(join(dir, 'c.txt'));
+    await sender.setInputFiles('#file-input-dir', dir);
+    await expect(receiver.locator('#files li', { hasText: 'c.txt' })).toContainText('removed on the sender');
+    const cBack = prngFill(0xc4, 40 * 1024);
+    await writeFile(join(dir, 'c.txt'), cBack);
+    await sender.setInputFiles('#file-input-dir', dir);
+    const shaCBack = sha256Hex(cBack);
+    await expectVerifiedByName(receiver, 'c.txt', shaCBack);
+    await expectVerifiedByName(sender, 'c.txt', shaCBack);
+    await expect(receiver.locator('#files li', { hasText: 'c.txt' })).toHaveCount(1);
+    expect((await fj(sender)).log.join('\n')).not.toContain('dropping unsyncable');
 
     // session is still live in both directions after all of it
     expect((await fj(sender)).state).toBe('transferring');
