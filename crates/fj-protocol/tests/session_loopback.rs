@@ -204,6 +204,7 @@ fn resume_after_interruption_epoch_bump() {
         channels: 1,
         sid: Some(sid),
         offer_sdp: OFFER.into(),
+        passphrase: None,
     })
     .unwrap();
     ini.set_files(&[fj_protocol::manifest::FileSpec {

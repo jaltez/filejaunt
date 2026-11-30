@@ -75,6 +75,7 @@ fn opts_p2() -> SessionOpts {
         channels: 1,
         sid: Some([3u8; 16]),
         offer_sdp: OFFER.into(),
+        passphrase: None,
     }
 }
 
@@ -86,6 +87,7 @@ fn opts_p3() -> SessionOpts {
         channels: 1,
         sid: Some([3u8; 16]),
         offer_sdp: OFFER.into(),
+        passphrase: None,
     }
 }
 

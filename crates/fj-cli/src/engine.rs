@@ -498,6 +498,7 @@ impl Engine {
                 channels: self.channels,
                 sid: None,
                 offer_sdp,
+                passphrase: None,
             })
             .map_err(|e| {
                 eprintln!("pairing failed: {}", e.msg());

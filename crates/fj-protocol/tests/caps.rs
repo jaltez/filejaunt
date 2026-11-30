@@ -34,6 +34,7 @@ fn paired(live: bool) -> (Session, Session, String) {
         channels: 1,
         sid: Some(SID),
         offer_sdp: OFFER.into(),
+        passphrase: None,
     })
     .expect("initiator");
     let (rsp, blob2) =

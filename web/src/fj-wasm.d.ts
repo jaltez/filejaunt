@@ -17,6 +17,7 @@ declare module 'fj-wasm' {
     debug_json(): string;
     answer_sdp(): string;
     sender_start(words: number, private3: boolean, offer_sdp: string, channels: number): unknown;
+    sender_restart(passphrase: string, private3: boolean, offer_sdp: string, channels: number): unknown;
     receiver_join(blob1: string, passphrase: string, answer_sdp: string): string;
     initiator_accept(blob2: string): void;
     initiator_private_blob3(): string;

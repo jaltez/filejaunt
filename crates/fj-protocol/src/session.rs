@@ -54,6 +54,9 @@ pub struct SessionOpts {
     pub sid: Option<[u8; 16]>,
     /// The offer SDP created by the glue BEFORE pairing starts.
     pub offer_sdp: String,
+    /// Reuse an existing passphrase (a fresh session of the same share:
+    /// new sid, same code/room). None generates `words` new words.
+    pub passphrase: Option<String>,
 }
 
 impl Default for SessionOpts {
@@ -65,6 +68,7 @@ impl Default for SessionOpts {
             channels: 1,
             sid: None,
             offer_sdp: String::new(),
+            passphrase: None,
         }
     }
 }
@@ -424,7 +428,10 @@ impl Session {
     /// Create the initiator (sender) session: generates the passphrase and
     /// envelope-1. Call `set_files` before the channel opens.
     pub fn initiator_new(opts: SessionOpts) -> Result<(Session, String, String)> {
-        let passphrase = words::generate(opts.words)?;
+        let passphrase = match opts.passphrase {
+            Some(p) => crate::pake::canonical_passphrase(&p),
+            None => words::generate(opts.words)?,
+        };
         let sid = opts.sid.unwrap_or_else(crate::pake::new_sid);
         let mut s = Session::empty(Role::Initiator, sid, 0, opts.private3, &passphrase)?;
         s.chunk_size = opts.chunk_size;

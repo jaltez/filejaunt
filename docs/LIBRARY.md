@@ -84,7 +84,7 @@ A secure context is required (HTTPS, or `localhost`). WebRTC and
 | `send(files, opts?)` | Start a session from `File[]`; returns after blob-1 exists. |
 | `process(blob, passphrase)` | Advance the state machine with the peer's blob. |
 | `pair(code)` | Relay pairing: consume the one-line code (or a bare passphrase). |
-| `restart()` | Re-pair the same session with a new receiver (same passphrase). |
+| `restart()` | Re-pair on the same passphrase. After a drop mid-transfer it resumes (already-verified files are kept); after a share that delivered everything it starts a fresh session with the same passphrase and code, so a different receiver gets the whole case. |
 | `sendText(text)` | Send one text message; resolves `false` if not connected. |
 | `togglePause(id)`, `cancel(id)` | Per-file queue control (sender). |
 | `setDir(handle)` | Receive into a `FileSystemDirectoryHandle`. The host must provide `events.confirmReceive`: collisions and hidden entries need explicit consent, and without the hook nothing is written (the session fails). Bytes are staged as `<name>.fjpart` and renamed to the final name only after the hash verifies. |

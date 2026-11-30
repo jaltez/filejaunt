@@ -468,6 +468,11 @@ export class Jaunt {
   private sessionCompleted = false;
   /** the last session ended in fail(): its tombstone must outlive the discard */
   private lastFailed = false;
+  /** The last sender start: a completed share restarted for a new receiver
+   *  re-runs these with the same passphrase (same code/room, new sid). */
+  private senderEntries: (File | ShareEntry)[] = [];
+  private senderOpts: SendOptions = {};
+  private senderSpecs: { name: string; path: string; size: number; sha256: string; gzip: boolean }[] = [];
   /** The last retired relay channel's departure (its room slot released). */
   private relayGone: Promise<void> = Promise.resolve();
   private pumpGen = 0;
@@ -628,6 +633,16 @@ export class Jaunt {
 
   /** Re-pair the same session with a receiver after a drop (same passphrase). */
   async restart(): Promise<void> {
+    // A completed share has nothing to resume: a new receiver would wait for
+    // bytes the sender already counts as done. Start a fresh session with the
+    // same passphrase instead (same code and room, new sid).
+    // only a share that delivered everything restarts fresh: a failed or
+    // running transfer keeps resuming (its remaining acks are still useful)
+    const settled = this.recs.length > 0 && this.recs.every((r) => r.verified);
+    if (this.senderEntries.length && (settled || (this.sessionCompleted && !this.lastFailed))) {
+      await this.exclusive(() => this.startSender(this.senderEntries, this.senderOpts, true));
+      return;
+    }
     await this.restartSender();
   }
 
@@ -896,6 +911,9 @@ export class Jaunt {
     this.core = null;
     this.passphrase = '';
     this.recs.length = 0;
+    this.senderEntries = [];
+    this.senderSpecs = [];
+    this.senderOpts = {};
     this.restored.clear();
     this.watched = [];
     this.pickedDir = null;
@@ -2092,9 +2110,13 @@ export class Jaunt {
     this.emitFiles();
   }
 
-  private async startSender(entries: (File | ShareEntry)[], opts: SendOptions): Promise<void> {
+  private async startSender(entries: (File | ShareEntry)[], opts: SendOptions, reuse = false): Promise<void> {
     const items = entries.map(normalizeEntry);
     if (!items.length) return;
+    if (!reuse) {
+      this.senderEntries = entries;
+      this.senderOpts = opts;
+    }
     const carriedRoots = this.carryWatchedRoots(items);
     this.resetSession(false);
     const gen = this.gen;
@@ -2108,13 +2130,20 @@ export class Jaunt {
     const gzipMode = this.gzipMode;
     this.lastIce = opts.ice ?? this.getIce();
 
-    const specs: { name: string; path: string; size: number; sha256: string; gzip: boolean }[] = [];
-    for (const { file, path } of items) {
-      // hashing can take minutes: a pairing started since then wins
+    // a snapshot restart reuses the hashes of the files it is re-offering
+    // (same File objects, immutable); live folders may have changed on disk
+    const specs: { name: string; path: string; size: number; sha256: string; gzip: boolean }[] = reuse && !this.senderOpts.live
+      ? [...this.senderSpecs]
+      : [];
+    if (!specs.length) {
+      for (const { file, path } of items) {
+        // hashing can take minutes: a pairing started since then wins
+        if (gen !== this.gen) return;
+        specs.push({ name: file.name, path, size: file.size, sha256: await this.sha256Hex(file), gzip: gzipMode === 'on' });
+      }
       if (gen !== this.gen) return;
-      specs.push({ name: file.name, path, size: file.size, sha256: await this.sha256Hex(file), gzip: gzipMode === 'on' });
+      this.senderSpecs = specs;
     }
-    if (gen !== this.gen) return;
 
     this.events.step('gathering ICE candidates…');
     let t: Transport;
@@ -2139,7 +2168,9 @@ export class Jaunt {
     this.wireTransport(t);
     let started: SenderStartResult;
     try {
-      started = this.core.senderStart(words, this.privatePairing, t.offerSdp, this.channelCount) as SenderStartResult;
+      started = (reuse
+        ? this.core.senderRestart(this.passphrase!, this.privatePairing, t.offerSdp, this.channelCount)
+        : this.core.senderStart(words, this.privatePairing, t.offerSdp, this.channelCount)) as SenderStartResult;
       this.core.setFilesLive(JSON.stringify(specs), opts.live === true);
     } catch (e) {
       this.fail(String(e));
@@ -2189,7 +2220,9 @@ export class Jaunt {
       // room + passphrase: debug state only where the e2e harness reads it
       this.hook.code = E2E ? code : '';
       this.events.pairingCode(code);
-      this.events.step('send the one-line code; pairing finishes by itself');
+      this.events.step(
+        reuse ? 'resend the one-line code; pairing finishes by itself' : 'send the one-line code; pairing finishes by itself',
+      );
       this.expect = 'sender-blob2';
       this.log(`pairing ready (mode ${this.privatePairing ? 'p3' : 'p2'}, channels ${this.channelCount}, sid ${this.hook.sid}, relay room ${room})`);
       void this.senderRelayExchange(relayUrl, room);
@@ -2199,7 +2232,7 @@ export class Jaunt {
     this.events.blobOut(started.blob1);
     this.events.step('paste blob-1 into the receiver, then paste its blob-2 here');
     this.expect = 'sender-blob2';
-    this.log(`pairing ready (mode ${this.privatePairing ? 'p3' : 'p2'}, channels ${this.channelCount}, sid ${this.hook.sid})`);
+    this.log(`pairing ready (mode ${this.privatePairing ? 'p3' : 'p2'}, channels ${this.channelCount}, sid ${this.hook.sid}${reuse ? ', fresh session' : ''})`);
   }
 
   /** Relay pairing (sender side): exchange blob-1/2 (and 3/4 for p3) through

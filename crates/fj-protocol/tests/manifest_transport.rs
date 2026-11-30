@@ -145,6 +145,7 @@ fn paired_before_manifest() -> Paired {
         channels: 1,
         sid: Some(SID),
         offer_sdp: OFFER.to_string(),
+        passphrase: None,
     })
     .expect("initiator");
     let (mut rsp, blob2) =
@@ -468,6 +469,7 @@ fn oversized_manifest_rejected_at_set_files() {
         channels: 1,
         sid: Some(SID),
         offer_sdp: OFFER.to_string(),
+        passphrase: None,
     })
     .expect("initiator");
     let e = ini.set_files(&specs).expect_err("over the cap");
@@ -581,6 +583,7 @@ fn finding_f_fragmented_resume_bitmap_travels_in_several_frames() {
         channels: 1,
         sid: Some(SID),
         offer_sdp: OFFER.to_string(),
+        passphrase: None,
     })
     .expect("initiator");
     let (mut rsp, blob2) =

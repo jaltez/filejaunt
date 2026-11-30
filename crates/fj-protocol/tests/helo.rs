@@ -18,6 +18,7 @@ fn opts() -> SessionOpts {
         channels: 1,
         sid: Some([8u8; 16]),
         offer_sdp: OFFER.into(),
+        passphrase: None,
     }
 }
 

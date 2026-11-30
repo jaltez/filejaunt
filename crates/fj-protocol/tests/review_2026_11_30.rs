@@ -48,6 +48,7 @@ fn opts(private3: bool, offer: &str) -> SessionOpts {
         channels: 1,
         sid: Some(SID),
         offer_sdp: offer.to_string(),
+        passphrase: None,
     }
 }
 
@@ -1373,4 +1374,47 @@ fn finding_n_a_re_paired_session_sends_its_helo_again() {
         }
     }
     assert!(!rsp.is_failed());
+}
+
+#[test]
+fn restart_reuses_the_passphrase_with_a_fresh_sid() {
+    // "pair with a different receiver" after a completed share: the sender
+    // starts over on the same passphrase (same room/code), with a new sid, so
+    // a receiver that never saw the session joins exactly like a first one.
+    let mut limiter = AttemptLimiter::new();
+    let (first, pass, _blob1) = Session::initiator_new(opts(false, OFFER)).unwrap();
+    let (second, pass2, blob1) = Session::initiator_new(SessionOpts {
+        passphrase: Some(pass.clone()),
+        sid: None, // a fresh session: new random sid
+        offer_sdp: OFFER2.to_string(),
+        ..opts(false, OFFER)
+    })
+    .unwrap();
+    assert_eq!(pass2, pass, "the restart keeps the passphrase");
+    assert_ne!(
+        first.sid_hex(),
+        second.sid_hex(),
+        "a fresh session, not a resume"
+    );
+    // and the restart's envelope-1 pairs a fresh responder
+    let (mut rsp, blob2) = Session::responder_join(&blob1, &pass2, ANSWER2, &mut limiter)
+        .expect("a fresh receiver joins the restarted sender");
+    let mut ini = second;
+    ini.initiator_accept(&blob2).expect("accept");
+    ini.set_files(&[FileSpec {
+        name: "case.bin".into(),
+        path: String::new(),
+        size: 1024,
+        sha256: "00".repeat(32),
+        gzip: false,
+        supersedes: None,
+    }])
+    .unwrap();
+    let helo = sends(ini.on_channel_open());
+    assert_eq!(frame_kind(&helo[0]), Some(HELLO));
+    for w in &helo {
+        for a in rsp.on_frame(w).unwrap() {
+            assert!(!matches!(a, Action::Fail { .. }), "{a:?}");
+        }
+    }
 }

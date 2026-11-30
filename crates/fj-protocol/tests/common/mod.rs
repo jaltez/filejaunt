@@ -164,6 +164,7 @@ impl Loop {
             channels: 1,
             sid: Some(SID),
             offer_sdp: OFFER.to_string(),
+            passphrase: None,
         })
         .expect("initiator");
         let (rsp, blob2, blob3, blob4) = if private3 {

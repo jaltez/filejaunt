@@ -221,6 +221,7 @@ fn gen_vectors() {
         channels: 1,
         sid: Some(SID),
         offer_sdp: OFFER.into(),
+        passphrase: None,
     })
     .unwrap();
     let _ = &mut ini;
