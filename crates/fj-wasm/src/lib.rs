@@ -274,7 +274,12 @@ impl FjCore {
     pub fn on_frame(&mut self, bytes: js_sys::Uint8Array) -> Result<(), JsValue> {
         let actions = self.with_session(|s| s.on_frame(&bytes.to_vec()))?;
         for a in actions {
-            // HELO/SDP/PAKE authentication failures count as pairing failures
+            // A pairing authentication failure counts against the limiter
+            // only when THIS side detected it (HELO fingerprint mismatch or
+            // a PAKE/decrypt failure raised locally). The core maps a peer's
+            // ERROR frame to PEER_CANCEL, so a peer announcing
+            // SEC_HELLO_MISMATCH / SEC_PAKE_FAILED with any text never
+            // spends this tab's budget.
             if let Action::Fail { code, .. } = &a
                 && matches!(
                     code,
@@ -987,5 +992,140 @@ mod parity {
                 .all(|c| c == ' ' || c.is_ascii_digit() || ('A'..='F').contains(&c)),
             "uppercase hex"
         );
+    }
+
+    // -- 2026-11-30 review: peer-reported failures (finding H) -------------
+
+    /// A sender `FjCore` paired with a raw responder `Session` (no
+    /// `test-util` here, so the peer's frames are real protocol output).
+    struct CorePair {
+        core: crate::FjCore,
+        rsp: Session,
+        sid: [u8; 16],
+    }
+
+    fn paired_core() -> CorePair {
+        let mut core = crate::FjCore::new();
+        let started: serde_json::Value =
+            serde_wasm_bindgen::from_value(core.sender_start(6, false, OFFER, 1).unwrap()).unwrap();
+        let pass = started["passphrase"].as_str().unwrap().to_string();
+        let mut limiter = AttemptLimiter::new();
+        let (rsp, blob2) = Session::responder_join(
+            started["blob1"].as_str().unwrap(),
+            &pass,
+            ANSWER,
+            &mut limiter,
+        )
+        .unwrap();
+        core.initiator_accept(&blob2).unwrap();
+        let data = vec![7u8; 1 << 16];
+        let files = [FileSpec {
+            name: "h.bin".into(),
+            path: String::new(),
+            size: data.len() as u64,
+            sha256: sha256_hex(&data),
+            gzip: false,
+            supersedes: None,
+        }];
+        core.set_files(&serde_json::to_string(&files).unwrap())
+            .unwrap();
+        let sid = rsp.sid();
+        CorePair { core, rsp, sid }
+    }
+
+    /// The `send` frames among the actions `core` has pending.
+    fn take_sends(core: &mut crate::FjCore) -> Vec<Vec<u8>> {
+        // `take_actions` hands out serde_wasm_bindgen Maps (the JS glue in
+        // web/src/wasm.ts turns them into plain objects), so read them back
+        // through the same serializer instead of Reflect on a Map.
+        let mut out = vec![];
+        for a in core.take_actions().iter() {
+            let v: serde_json::Value = serde_wasm_bindgen::from_value(a).expect("action JSON");
+            if v.get("t").and_then(|t| t.as_str()) != Some("send") {
+                continue;
+            }
+            let bytes: Vec<u8> =
+                serde_json::from_value(v.get("bytes").cloned().expect("bytes")).expect("bytes");
+            out.push(bytes);
+        }
+        out
+    }
+
+    /// Every pending action of `core`, as JSON.
+    fn take_json(core: &mut crate::FjCore) -> Vec<serde_json::Value> {
+        core.take_actions()
+            .iter()
+            .map(|a| serde_wasm_bindgen::from_value(a).expect("action JSON"))
+            .collect()
+    }
+
+    fn feed(core: &mut crate::FjCore, wire: &[u8]) {
+        core.on_frame(js_sys::Uint8Array::from(wire)).unwrap();
+    }
+
+    #[wasm_bindgen_test]
+    fn finding_h_peer_reported_error_is_peer_cancel_and_never_counts_as_a_pairing_failure() {
+        let mut p = paired_core();
+        // HELOs in both directions (the manifest too)
+        p.core.on_channel_open().unwrap();
+        for w in take_sends(&mut p.core) {
+            p.rsp.on_frame(&w).unwrap();
+        }
+        for a in p.rsp.on_channel_open() {
+            if let Action::Send(w) = a {
+                feed(&mut p.core, &w);
+            }
+        }
+        take_json(&mut p.core); // HELO bookkeeping
+        // The peer fails the session with an ERROR frame of its own: here
+        // in answer to a CANCEL for a file it does not know.
+        p.core.cancel(99).unwrap();
+        let mut error_frame = None;
+        let wires = take_sends(&mut p.core);
+        let mut debug = format!(
+            "cancel sends={} kinds={:?} rsp_failed_before={}",
+            wires.len(),
+            wires.iter().map(|w| w.get(1).copied()).collect::<Vec<_>>(),
+            p.rsp.is_failed()
+        );
+        for w in wires {
+            let acts = p.rsp.on_frame(&w).unwrap();
+            debug.push_str(&format!(" acts={}", acts.len()));
+            for a in acts {
+                if let Action::Send(w) = a {
+                    error_frame = Some(w);
+                }
+            }
+        }
+        let error_frame =
+            error_frame.unwrap_or_else(|| panic!("the peer answered with an ERROR frame: {debug}"));
+        assert!(p.rsp.is_failed());
+        feed(&mut p.core, &error_frame);
+        let actions = take_json(&mut p.core);
+        assert_eq!(actions.len(), 1, "{actions:?}");
+        assert_eq!(actions[0]["t"], "fail");
+        assert_eq!(actions[0]["code"], "PEER_CANCEL");
+        let msg = actions[0]["msg"].as_str().unwrap();
+        assert!(msg.starts_with("peer reported PROTO_MALFORMED: "), "{msg}");
+        assert!(p.core.is_failed());
+        assert_eq!(
+            p.core.limiter.failures(&p.sid),
+            0,
+            "a peer-reported failure never spends the pairing budget"
+        );
+    }
+
+    #[wasm_bindgen_test]
+    fn finding_h_locally_detected_pairing_failure_still_counts() {
+        let mut p = paired_core();
+        p.core.on_channel_open().unwrap();
+        take_json(&mut p.core);
+        // garbage before HELO: the decrypt failure is detected on this side
+        feed(&mut p.core, &[0u8; 40]);
+        let actions = take_json(&mut p.core);
+        assert_eq!(actions.len(), 1, "{actions:?}");
+        assert_eq!(actions[0]["code"], "SEC_PAKE_FAILED");
+        assert!(p.core.is_failed());
+        assert_eq!(p.core.limiter.failures(&p.sid), 1);
     }
 }

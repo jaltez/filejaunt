@@ -161,7 +161,9 @@ fn tampered_envelope_fails() {
 #[test]
 fn p3_envelope_keys_are_one_shot() {
     // F1: each p3 envelope subkey seals exactly one SDP per pairing; a
-    // second seal attempt (even with different SDP) must fail hard.
+    // second seal attempt (even with different SDP) must fail hard — and
+    // (D) the refused seal fails that session closed, so the pairing can
+    // never continue on a subkey that was asked for twice.
     let mut limiter = AttemptLimiter::new();
     let (mut ini, pass, blob1) = Session::initiator_new(opts_p3()).unwrap();
     let (mut rsp, _blob2) = Session::responder_join(&blob1, &pass, "", &mut limiter).unwrap();
@@ -170,6 +172,9 @@ fn p3_envelope_keys_are_one_shot() {
     let e = ini.initiator_private_blob3().unwrap_err();
     assert_eq!(e.code(), ErrorCode::SecPakeFailed);
     assert!(e.msg().contains("already used"));
+    assert!(ini.is_failed(), "the initiator fails closed");
+    assert!(ini.verify_checksum().is_none(), "its keys are gone");
+    assert!(ini.initiator_private_final("FJ1.bm9w").is_err());
 
     let offer = rsp.responder_private_offer(&blob3, &mut limiter).unwrap();
     assert_eq!(offer, OFFER);
@@ -179,9 +184,19 @@ fn p3_envelope_keys_are_one_shot() {
         .unwrap_err();
     assert_eq!(e.code(), ErrorCode::SecPakeFailed);
     assert!(e.msg().contains("already used"));
+    assert!(rsp.is_failed(), "the responder fails closed too");
 
-    // The one-shot blobs themselves still complete the pairing normally.
-    ini.initiator_private_final(&_blob4).unwrap();
+    // The one-shot blobs themselves still complete a pairing normally.
+    let (mut ini, pass, blob1) = Session::initiator_new(opts_p3()).unwrap();
+    let (mut rsp, blob2) = Session::responder_join(&blob1, &pass, "", &mut limiter).unwrap();
+    ini.initiator_accept(&blob2).unwrap();
+    let blob3 = ini.initiator_private_blob3().unwrap();
+    assert_eq!(
+        rsp.responder_private_offer(&blob3, &mut limiter).unwrap(),
+        OFFER
+    );
+    let blob4 = rsp.responder_private_blob4(ANSWER).unwrap();
+    ini.initiator_private_final(&blob4).unwrap();
     assert_eq!(ini.k_root_hex_for_test(), rsp.k_root_hex_for_test());
 }
 

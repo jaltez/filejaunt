@@ -147,6 +147,14 @@ pub fn validate_env1(e: &Envelope1) -> Result<([u8; 16], PairingMode)> {
     if e.pake.len() > 4096 {
         return err(ErrorCode::ProtoMalformed, "pake message too large");
     }
+    if mode == PairingMode::P3 && e.sdp.is_some() {
+        // private pairing promises no SDP in clear anywhere; an envelope
+        // that declares p3 and still carries one is a downgrade attempt
+        return err(
+            ErrorCode::ProtoMalformed,
+            "envelope-1 declares private pairing but carries a clear SDP",
+        );
+    }
     Ok((sid, mode))
 }
 

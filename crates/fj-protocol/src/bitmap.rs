@@ -88,20 +88,47 @@ impl Bitmap {
         self.count_ones() == self.len
     }
 
-    /// Runs of SET bits: ordered, non-overlapping, len >= 1.
+    /// Runs of SET bits: ordered, non-overlapping, len >= 1. Word-wise:
+    /// a run never costs more than one step per 64-bit word it crosses.
     pub fn to_runs(&self) -> Vec<(u64, u64)> {
         let mut runs = Vec::new();
-        let mut i = 0u64;
-        while i < self.len {
-            if self.get(i) {
-                let start = i;
-                while i < self.len && self.get(i) {
-                    i += 1;
+        // start bit of the run still open, or None when the last bit seen
+        // was clear
+        let mut open: Option<u64> = None;
+        for (wi, &word) in self.words.iter().enumerate() {
+            let base = (wi * 64) as u64;
+            // `w` holds the word's bits from `off` upwards (bit 0 of `w`
+            // is bit `off` of the word)
+            let mut w = word;
+            let mut off = 0u32;
+            while w != 0 {
+                let zeros = w.trailing_zeros();
+                if zeros > 0
+                    && let Some(start) = open.take()
+                {
+                    // the open run ended where these zeros begin
+                    runs.push((start, base + off as u64 - start));
                 }
-                runs.push((start, i - start));
-            } else {
-                i += 1;
+                w >>= zeros;
+                off += zeros;
+                if open.is_none() {
+                    open = Some(base + off as u64);
+                }
+                let ones = w.trailing_ones();
+                off += ones;
+                // a shift by 64 would overflow: the word is exhausted
+                w = if off == 64 { 0 } else { w >> ones };
             }
+            // the rest of the word is clear: an open run ends here (a run
+            // only crosses into the next word when this one ends in ones)
+            if off < 64
+                && let Some(start) = open.take()
+            {
+                runs.push((start, base + off as u64 - start));
+            }
+        }
+        if let Some(start) = open {
+            runs.push((start, self.len - start));
         }
         runs
     }

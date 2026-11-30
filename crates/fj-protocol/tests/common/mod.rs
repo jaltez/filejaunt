@@ -49,15 +49,27 @@ pub fn payload_len(wire: &[u8]) -> usize {
 /// Encrypt `frame` with the epoch-0 key `from` holds for `dir`, so a test
 /// can feed the peer arbitrary frames as if `from` had sent them.
 pub fn craft_as(from: &Session, sid: &[u8; 16], dir: Dir, frame: &Frame, counter: u32) -> Vec<u8> {
+    craft_as_epoch(from, sid, dir, 0, frame, counter)
+}
+
+/// Like `craft_as`, under the keys of `epoch` (a resumed pairing).
+pub fn craft_as_epoch(
+    from: &Session,
+    sid: &[u8; 16],
+    dir: Dir,
+    epoch: u32,
+    frame: &Frame,
+    counter: u32,
+) -> Vec<u8> {
     // `k_root_hex_for_test` IS K_root: feed it straight to the derivation
     let root = hex::decode(from.k_root_hex_for_test().expect("k_root")).expect("hex k_root");
     let root = fj_protocol::crypto::Key32::new(root.try_into().expect("32-byte k_root"));
-    let key = fj_protocol::crypto::derive_dir_key(&root, sid, dir, 0);
+    let key = fj_protocol::crypto::derive_dir_key(&root, sid, dir, epoch);
     let mut plain = Vec::new();
     frame.encode(&mut plain, counter);
     let mut header = [0u8; 12];
     header.copy_from_slice(&plain[..12]);
-    let ct = fj_protocol::crypto::encrypt_frame(&key, 0, dir, counter, &header, &plain[12..]);
+    let ct = fj_protocol::crypto::encrypt_frame(&key, epoch, dir, counter, &header, &plain[12..]);
     let mut wire = plain[..12].to_vec();
     wire.extend_from_slice(&ct);
     wire
@@ -282,6 +294,21 @@ impl Loop {
                     && u16::from_le_bytes([w[2], w[3]]) == file
             })
             .count()
+    }
+
+    /// Replace both sessions (a pair re-paired outside the loop) and forget
+    /// everything queued for the previous ones.
+    pub fn install(&mut self, ini: Session, rsp: Session) {
+        self.ini = ini;
+        self.rsp = rsp;
+        self.ini_out.clear();
+        self.rsp_out.clear();
+        self.pending_hash.clear();
+    }
+
+    /// Frames still queued in both directions.
+    pub fn queued(&self) -> usize {
+        self.ini_out.len() + self.rsp_out.len()
     }
 
     pub fn apply(&mut self, role: Role, actions: Vec<Action>) {

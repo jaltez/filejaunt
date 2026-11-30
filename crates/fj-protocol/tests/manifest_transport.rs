@@ -568,10 +568,11 @@ fn append_of_300_entries_is_split_into_several_frames() {
 }
 
 #[test]
-fn oversized_control_frame_fails_closed() {
-    // A saved receiver bitmap fragmented into more than 64 KiB of runs
-    // cannot be announced within the transport limit: the session fails
-    // instead of handing webrtc an undeliverable message.
+fn finding_f_fragmented_resume_bitmap_travels_in_several_frames() {
+    // A saved receiver bitmap fragmented into more runs than one 64 KiB
+    // control frame can carry (32768 single-chunk runs here) is announced
+    // as several BITMAP frames, each within the transport limit; the
+    // initiator merges them as they arrive.
     let mut limiter = AttemptLimiter::new();
     let (mut ini, pass, blob1) = Session::initiator_new(SessionOpts {
         words: 6,
@@ -626,18 +627,43 @@ fn oversized_control_frame_fails_closed() {
 
     let a = sends(ini.on_channel_open());
     let b = sends(rsp.on_channel_open());
-    let mut fails = vec![];
-    for w in a {
-        for act in rsp.on_frame(&w).expect("initiator frames") {
-            if let Action::Fail { code, msg } = act {
-                fails.push((code, msg));
+    // both HELOs in: the responder's resume BITMAPs come back with the
+    // actions of the initiator's HELO (our own HELO went out first)
+    let mut from_rsp = b;
+    for w in &a {
+        for act in rsp.on_frame(w).expect("initiator frames") {
+            assert!(!matches!(act, Action::Fail { .. }), "{act:?}");
+            if let Action::Send(w) = act {
+                from_rsp.push(w);
             }
         }
     }
-    assert_eq!(fails.len(), 1, "{fails:?}");
-    assert_eq!(fails[0].0, ErrorCode::ProtoMalformed);
-    assert!(fails[0].1.contains("exceeds"), "{}", fails[0].1);
-    assert!(rsp.is_failed());
-    // nothing undeliverable left the receiver
-    assert!(b.iter().all(|w| w.len() <= MAX_CONTROL_FRAME));
+    let bitmaps = from_rsp
+        .iter()
+        .filter(|w| frame_kind(w) == Some(FrameType::Bitmap as u8))
+        .count();
+    assert!(
+        (16..=20).contains(&bitmaps),
+        "32768 runs need ~17 BITMAP frames, got {bitmaps}"
+    );
+    assert!(
+        from_rsp.iter().all(|w| w.len() <= MAX_CONTROL_FRAME),
+        "nothing undeliverable leaves the receiver"
+    );
+    let mut acked = 0;
+    for w in &from_rsp {
+        for act in ini.on_frame(w).expect("responder frames") {
+            assert!(!matches!(act, Action::Fail { .. }), "{act:?}");
+            if let Action::Progress { done, .. } = act {
+                acked = done;
+            }
+        }
+    }
+    assert!(!ini.is_failed() && !rsp.is_failed());
+    assert_eq!(acked, 32768 * 16384, "every run merged");
+    assert_eq!(
+        ini.next_send_chunk(0),
+        Some((1, 16384)),
+        "holes first: the missing odd chunks"
+    );
 }

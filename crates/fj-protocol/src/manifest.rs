@@ -196,6 +196,13 @@ pub fn validate_entry(e: &FileEntry) -> Result<()> {
 impl Manifest {
     /// Full strict validation. Rejects malformed/malicious manifests.
     pub fn validate(&self) -> Result<()> {
+        self.validate_live(&[])
+    }
+
+    /// `validate`, with the ids in `retired` (removed or superseded earlier
+    /// in the session) treated as no longer live: their output paths do not
+    /// count against new entries, so a removed file can be added back.
+    pub(crate) fn validate_live(&self, retired: &[u16]) -> Result<()> {
         if self.v != PROTOCOL_VERSION {
             return err(ErrorCode::ProtoVersion, "manifest version mismatch");
         }
@@ -209,13 +216,18 @@ impl Manifest {
             return err(ErrorCode::PathRejected, "too many files in manifest");
         }
         let mut ids = std::collections::HashSet::with_capacity(self.files.len());
-        // F4: two entries mapping to the same output path (path+name) must
-        // never silently overwrite each other on the receiver. Entries
-        // retired via `supersedes` are excluded: their replacement
-        // legitimately carries the same path.
-        let superseded: std::collections::HashSet<u16> =
-            self.files.iter().filter_map(|f| f.supersedes).collect();
-        let mut names = std::collections::HashSet::with_capacity(self.files.len());
+        // F4: two LIVE entries mapping to the same output path (path+name)
+        // must never silently overwrite each other on the receiver. Entries
+        // superseded via `supersedes` or retired earlier are excluded:
+        // their replacement legitimately carries the same path.
+        let superseded: std::collections::HashSet<u16> = self
+            .files
+            .iter()
+            .filter_map(|f| f.supersedes)
+            .chain(retired.iter().copied())
+            .collect();
+        let mut lower = std::collections::HashSet::with_capacity(self.files.len());
+        let mut upper = std::collections::HashSet::with_capacity(self.files.len());
         let mut total = 0u64;
         let mut total_chunks = 0u64;
         for f in &self.files {
@@ -225,11 +237,14 @@ impl Manifest {
                     format!("duplicate file id {}", f.id),
                 );
             }
-            if !superseded.contains(&f.id) && !names.insert(normalized(&f.path, &f.name)) {
-                return err(
-                    ErrorCode::PathRejected,
-                    format!("duplicate path+name {} / {}", f.path, f.name),
-                );
+            if !superseded.contains(&f.id) {
+                let (lo, up) = foldings(&f.path, &f.name);
+                if !lower.insert(lo) || !upper.insert(up) {
+                    return err(
+                        ErrorCode::PathRejected,
+                        format!("duplicate path+name {} / {}", f.path, f.name),
+                    );
+                }
             }
             validate_name(&f.name)?;
             validate_path(&f.path)?;
@@ -292,24 +307,46 @@ const DOS_RESERVED: [&str; 22] = [
     "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 ];
 
-/// Case- and normalization-folded output path, so `A.txt`/`a.txt` or NFC/NFD
-/// spellings of the same name collide on case- or normalization-insensitive
-/// filesystems instead of silently overwriting each other (R8).
-fn normalized(path: &str, name: &str) -> String {
+/// Suffix the glue uses for a file still being received (`<name>.fjpart`);
+/// reserved in `validate_name` on every platform.
+pub const PART_SUFFIX: &str = ".fjpart";
+
+/// Case foldings of an NFKC-normalized output path, so `A.txt`/`a.txt` or
+/// NFC/NFD spellings of the same name collide on case- or
+/// normalization-insensitive filesystems instead of silently overwriting
+/// each other (R8). Returned as (lowercased, simple-uppercased): NTFS/APFS
+/// fold case without regard to direction, so `I.txt`/`ı.txt` or
+/// `Σ.txt`/`ς.txt` collide as well — they only meet under one of the two
+/// foldings. The uppercase is "simple" (one char per char, no expansions
+/// like `ß` -> `SS`), matching what those filesystems actually compare.
+fn foldings(path: &str, name: &str) -> (String, String) {
     use unicode_normalization::UnicodeNormalization;
     let joined = if path.is_empty() {
         name.to_string()
     } else {
         format!("{path}/{name}")
     };
-    joined.nfkc().collect::<String>().to_lowercase()
+    let joined: String = joined.nfkc().collect();
+    let upper: String = joined
+        .chars()
+        .map(|c| {
+            let mut up = c.to_uppercase();
+            match (up.next(), up.next()) {
+                (Some(u), None) => u,
+                _ => c,
+            }
+        })
+        .collect();
+    (joined.to_lowercase(), upper)
 }
 
 /// File name rules: 1..=255 UTF-8 bytes, no '/', '\', NUL, control chars
 /// (< 0x20), not "." or "..". Unconditional Windows-hostile rules (same
 /// criteria for sender and receiver on every platform, F11): no ':' (NTFS
-/// alternate data streams / drive letters), no trailing '.' or ' ', and no
-/// DOS reserved device stem.
+/// alternate data streams / drive letters), no trailing '.' or ' ', no
+/// DOS reserved device stem (NFKC-normalized, so `COM¹` is `COM1`), and
+/// never the partial-file suffix `.fjpart` (the glue stages a file as
+/// `<name>.fjpart`, which a manifest entry could otherwise impersonate).
 pub fn validate_name(name: &str) -> Result<()> {
     if name.is_empty() {
         return err(ErrorCode::PathRejected, "empty file name");
@@ -350,7 +387,20 @@ pub fn validate_name(name: &str) -> Result<()> {
     if name.ends_with('.') || name.ends_with(' ') {
         return err(ErrorCode::PathRejected, "file name ends with '.' or space");
     }
-    let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
+    if name.to_lowercase().ends_with(PART_SUFFIX) {
+        return err(
+            ErrorCode::PathRejected,
+            "file name ends in .fjpart (reserved for partial files)",
+        );
+    }
+    use unicode_normalization::UnicodeNormalization;
+    let stem: String = name
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .nfkc()
+        .collect::<String>()
+        .to_uppercase();
     if DOS_RESERVED.contains(&stem.as_str()) {
         return err(ErrorCode::PathRejected, "DOS reserved device name");
     }

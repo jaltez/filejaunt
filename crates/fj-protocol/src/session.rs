@@ -179,6 +179,10 @@ struct Snapshot {
     resumed: bool,
     files: Vec<FileSnap>,
     paused: Vec<u16>,
+    /// Ids paused through the local API (a peer RESUME never lifts them);
+    /// absent in snapshots written before it existed.
+    #[serde(default)]
+    paused_local: Vec<u16>,
     cancelled: Vec<u16>,
     /// M4: files retired by REMOVE or superseded by a later append.
     #[serde(default)]
@@ -230,6 +234,12 @@ struct ManifestRx {
 fn manifest_parts(total_len: usize) -> usize {
     total_len.div_ceil(MANIFEST_INLINE_MAX)
 }
+
+/// Runs of set bits carried by one BITMAP frame. Each run serialises to at
+/// most ~24 bytes of JSON (chunk indices stay below 2^27), so 2000 runs
+/// fit `MAX_CONTROL_FRAME` with room to spare; a more fragmented `have`
+/// travels as several frames the initiator merges.
+const BITMAP_RUNS_PER_FRAME: usize = 2000;
 
 impl ManifestRx {
     /// Assembler for a MANIFEST_BEGIN, or `None` on parameters no sender
@@ -335,10 +345,17 @@ pub struct Session {
     ctrl_seq: u32,
     phase: Phase,
     helo_received: bool,
+    /// Our HELO went out with the channel open. Set once the peer's HELO
+    /// may have arrived first, so the resume handshake always follows it.
+    helo_sent: bool,
     manifest_sent: bool,
     manifest: Option<Manifest>,
     files: Vec<FileState>,
     paused: BTreeSet<u16>,
+    /// Ids paused through the local API (`pause`): a peer RESUME, single
+    /// or FILE_ALL, never lifts these; a local `resume` clears both sets.
+    /// Always a subset of `paused`.
+    paused_local: BTreeSet<u16>,
     cancelled: BTreeSet<u16>,
     /// M4: ids retired by REMOVE or superseded; never sent, always settles.
     retired: BTreeSet<u16>,
@@ -454,11 +471,36 @@ impl Session {
     /// Initiator consumes envelope-2: finishes PAKE, decrypts the answer
     /// (p2). SEC_PAKE_FAILED on wrong passphrase / tampered envelope.
     pub fn initiator_accept(&mut self, blob2_raw: &str) -> Result<Vec<Action>> {
+        self.pairing(|s| s.accept_blob2(blob2_raw))
+    }
+
+    fn accept_blob2(&mut self, blob2_raw: &str) -> Result<Vec<Action>> {
         self.ensure_role(Role::Initiator)?;
         let env2: Envelope2 =
             serde_json::from_str(&crate::envelope::inflate(blob2_raw)?).map_err(|e| {
                 crate::error::Error::new(ErrorCode::ProtoMalformed, format!("bad envelope-2: {e}"))
             })?;
+        if env2.v != PROTOCOL_VERSION {
+            return err(ErrorCode::ProtoVersion, "envelope version mismatch");
+        }
+        // The answer travels exactly one way per pairing mode: under K_env_a
+        // in p2, inside blob-4 in p3. A blob-2 of the other shape is a
+        // downgrade attempt on the signaling path, never an answer to use.
+        match (self.private3, env2.sdpe.as_ref()) {
+            (false, None) => {
+                return err(
+                    ErrorCode::ProtoMalformed,
+                    "envelope-2 carries no encrypted answer",
+                );
+            }
+            (true, Some(_)) => {
+                return err(
+                    ErrorCode::ProtoMalformed,
+                    "envelope-2 carries an answer in private pairing",
+                );
+            }
+            _ => {}
+        }
         self.pair_finish(&env2.pake)?;
         if let Some(sdpe) = &env2.sdpe {
             let ct = crate::envelope::b64_decode(sdpe)?;
@@ -483,6 +525,10 @@ impl Session {
 
     /// Initiator -> responder: encrypted offer.
     pub fn initiator_private_blob3(&mut self) -> Result<String> {
+        self.pairing(|s| s.seal_offer())
+    }
+
+    fn seal_offer(&mut self) -> Result<String> {
         // F1: the envelope-offer subkey seals exactly one SDP per pairing;
         // a second seal would reuse the GCM key+nonce.
         if self.env_offer_sealed {
@@ -503,12 +549,13 @@ impl Session {
             "sdp-offer",
             &self.offer_sdp,
         );
-        let blob = crate::envelope::serialize(&Envelope3 {
+        // armed right after the seal: a failure below must never leave the
+        // subkey available for a second use
+        self.env_offer_sealed = true;
+        crate::envelope::serialize(&Envelope3 {
             v: PROTOCOL_VERSION,
             sdpe: crate::envelope::b64(&ct),
-        })?;
-        self.env_offer_sealed = true;
-        Ok(blob)
+        })
     }
 
     /// Responder decrypts blob-3 and returns the offer SDP for the glue to
@@ -518,11 +565,21 @@ impl Session {
         blob3_raw: &str,
         limiter: &mut AttemptLimiter,
     ) -> Result<String> {
+        self.pairing(|s| s.open_offer(blob3_raw, limiter))
+    }
+
+    fn open_offer(&mut self, blob3_raw: &str, limiter: &mut AttemptLimiter) -> Result<String> {
         self.ensure_role(Role::Responder)?;
+        if !self.private3 {
+            return err(ErrorCode::ProtoMalformed, "session is not in private mode");
+        }
         let env3: Envelope3 =
             serde_json::from_str(&crate::envelope::inflate(blob3_raw)?).map_err(|e| {
                 crate::error::Error::new(ErrorCode::ProtoMalformed, format!("bad envelope-3: {e}"))
             })?;
+        if env3.v != PROTOCOL_VERSION {
+            return err(ErrorCode::ProtoVersion, "envelope version mismatch");
+        }
         let ct = crate::envelope::b64_decode(&env3.sdpe)?;
         let Some(k) = self.k_root.as_ref() else {
             return err(ErrorCode::ProtoMalformed, "keys not derived");
@@ -545,6 +602,10 @@ impl Session {
 
     /// Responder -> initiator: encrypted answer (after the glue created it).
     pub fn responder_private_blob4(&mut self, answer_sdp: &str) -> Result<String> {
+        self.pairing(|s| s.seal_answer(answer_sdp))
+    }
+
+    fn seal_answer(&mut self, answer_sdp: &str) -> Result<String> {
         // F1: the envelope-answer subkey seals exactly one SDP per pairing;
         // a second seal would reuse the GCM key+nonce.
         if self.env_answer_sealed {
@@ -557,7 +618,6 @@ impl Session {
         if !self.private3 {
             return err(ErrorCode::ProtoMalformed, "session is not in private mode");
         }
-        self.answer_sdp = answer_sdp.to_string();
         let k = self.k_root.as_ref().ok_or_else(|| {
             crate::error::Error::new(ErrorCode::ProtoMalformed, "keys not derived")
         })?;
@@ -566,21 +626,32 @@ impl Session {
             "sdp-answer",
             answer_sdp,
         );
-        let blob = crate::envelope::serialize(&Envelope4 {
+        // armed right after the seal (see seal_offer)
+        self.env_answer_sealed = true;
+        self.answer_sdp = answer_sdp.to_string();
+        crate::envelope::serialize(&Envelope4 {
             v: PROTOCOL_VERSION,
             sdpe: crate::envelope::b64(&ct),
-        })?;
-        self.env_answer_sealed = true;
-        Ok(blob)
+        })
     }
 
     /// Initiator consumes blob-4.
     pub fn initiator_private_final(&mut self, blob4_raw: &str) -> Result<Vec<Action>> {
+        self.pairing(|s| s.accept_blob4(blob4_raw))
+    }
+
+    fn accept_blob4(&mut self, blob4_raw: &str) -> Result<Vec<Action>> {
         self.ensure_role(Role::Initiator)?;
+        if !self.private3 {
+            return err(ErrorCode::ProtoMalformed, "session is not in private mode");
+        }
         let env4: Envelope4 =
             serde_json::from_str(&crate::envelope::inflate(blob4_raw)?).map_err(|e| {
                 crate::error::Error::new(ErrorCode::ProtoMalformed, format!("bad envelope-4: {e}"))
             })?;
+        if env4.v != PROTOCOL_VERSION {
+            return err(ErrorCode::ProtoVersion, "envelope version mismatch");
+        }
         let ct = crate::envelope::b64_decode(&env4.sdpe)?;
         let Some(k) = self.k_root.as_ref() else {
             return err(ErrorCode::ProtoMalformed, "keys not derived");
@@ -600,6 +671,12 @@ impl Session {
 
     /// Restored initiator re-pairs: bumps the epoch, returns envelope-1.
     pub fn resume_initiator(&mut self, passphrase: &str, offer_sdp: &str) -> Result<String> {
+        self.pairing(|s| s.repair_initiator(passphrase, offer_sdp))
+    }
+
+    /// Everything that can fail is checked before the session is mutated,
+    /// so a refused resume leaves the restored state exactly as it was.
+    fn repair_initiator(&mut self, passphrase: &str, offer_sdp: &str) -> Result<String> {
         self.ensure_role(Role::Initiator)?;
         if self.manifest.is_none() {
             return err(
@@ -607,9 +684,13 @@ impl Session {
                 "cannot resume without a manifest",
             );
         }
-        self.epoch = self.epoch.checked_add(1).ok_or_else(|| {
+        if offer_sdp.is_empty() {
+            return err(ErrorCode::ProtoMalformed, "offer SDP required");
+        }
+        let next_epoch = self.epoch.checked_add(1).ok_or_else(|| {
             crate::error::Error::new(ErrorCode::ProtoMalformed, "epoch exhausted")
         })?;
+        self.epoch = next_epoch;
         self.reset_transport_state();
         self.passphrase = Zeroizing::new(crate::pake::canonical_passphrase(passphrase));
         self.pair_start(offer_sdp)?;
@@ -617,9 +698,21 @@ impl Session {
         self.build_envelope1()
     }
 
-    /// Restored responder re-pairs via a fresh envelope-1 (same sid, ep =
-    /// its epoch + 1) and a new answer SDP.
+    /// Restored responder re-pairs via a fresh envelope-1 (same sid, `ep`
+    /// above its saved epoch) and a new answer SDP. The epoch only moves
+    /// forward: the initiator burns one on every restart, so it may be
+    /// ahead by any number of attempts that never reached this side.
     pub fn resume_responder(
+        &mut self,
+        blob1_raw: &str,
+        passphrase: &str,
+        answer_sdp: &str,
+        limiter: &mut AttemptLimiter,
+    ) -> Result<String> {
+        self.pairing(|s| s.repair_responder(blob1_raw, passphrase, answer_sdp, limiter))
+    }
+
+    fn repair_responder(
         &mut self,
         blob1_raw: &str,
         passphrase: &str,
@@ -639,13 +732,16 @@ impl Session {
             return err(ErrorCode::ProtoMalformed, "resume sid mismatch");
         }
         limiter.check(&sid)?;
-        let Some(next_epoch) = self.epoch.checked_add(1) else {
+        if self.epoch == u32::MAX {
             return err(ErrorCode::ProtoMalformed, "epoch exhausted");
-        };
-        if env1.ep != next_epoch {
-            return err(ErrorCode::ProtoMalformed, "resume epoch must be exactly +1");
         }
-        self.epoch = next_epoch;
+        if env1.ep <= self.epoch {
+            return err(
+                ErrorCode::ProtoMalformed,
+                "resume epoch is not newer than the saved one",
+            );
+        }
+        self.epoch = env1.ep;
         self.channels = env1.ch.clamp(1, crate::CHANNELS_MAX);
         self.private3 = matches!(mode, PairingMode::P3);
         self.reset_transport_state();
@@ -704,7 +800,12 @@ impl Session {
             .collect();
         for file in announced {
             let runs = self.file_ref(file).expect("file state").have.to_runs();
-            actions.push(self.send(Frame::Bitmap { file, runs }));
+            for part in runs.chunks(BITMAP_RUNS_PER_FRAME) {
+                actions.push(self.send(Frame::Bitmap {
+                    file,
+                    runs: part.to_vec(),
+                }));
+            }
             if verify.contains(&file) {
                 self.file_mut(file).expect("file state").done_claimed = true;
                 actions.extend(self.start_hash(file));
@@ -746,6 +847,9 @@ impl Session {
     /// Like `set_files`, but marks the session as a live share: with a
     /// CAPS_LIVE peer the session stays open after all files settle.
     pub fn set_files_live(&mut self, specs: &[FileSpec], live: bool) -> Result<()> {
+        if self.is_terminal() {
+            return err(ErrorCode::ProtoMalformed, "session not active");
+        }
         self.ensure_role(Role::Initiator)?;
         if live && self.local_caps & CAPS_LIVE == 0 {
             return err(
@@ -755,7 +859,7 @@ impl Session {
         }
         let mut manifest = build_manifest(&self.sid, self.epoch, specs, self.chunk_size)?;
         manifest.live = live;
-        self.set_manifest(manifest)?;
+        self.set_manifest(manifest, &[])?;
         // carry the per-file compression decision into the send state
         self.carry_gzip(specs);
         Ok(())
@@ -769,8 +873,10 @@ impl Session {
         }
     }
 
-    pub(crate) fn set_manifest(&mut self, manifest: Manifest) -> Result<()> {
-        manifest.validate()?;
+    /// Install a manifest that was already validated: `retired` lets ids
+    /// removed earlier keep their output path free for a replacement.
+    pub(crate) fn set_manifest(&mut self, manifest: Manifest, retired: &[u16]) -> Result<()> {
+        manifest.validate_live(retired)?;
         // R2(c): the wire cap on one serialized manifest
         if self.role == Role::Initiator && serialized_len(&manifest) > MANIFEST_MAX_BYTES {
             return err(ErrorCode::PathRejected, "manifest too large");
@@ -803,23 +909,41 @@ impl Session {
 
     /// The glue calls this once the DataChannel is open. Emits encrypted
     /// HELO (and, for the initiator, MANIFEST + DONEs for empty files).
+    /// The peer's HELO may have arrived first: then ours goes out now and
+    /// whatever that HELO triggers (the resume handshake) follows it. A
+    /// second call is a no-op.
     pub fn on_channel_open(&mut self) -> Vec<Action> {
-        if self.phase != Phase::Paired {
+        if self.helo_sent || self.is_terminal() {
+            return vec![];
+        }
+        if self.phase != Phase::Paired && self.phase != Phase::Active {
             return vec![
                 self.fail_action(ErrorCode::ProtoMalformed, "channel opened in wrong phase"),
             ];
         }
         let mut actions = vec![self.send_helo()];
-        self.phase = Phase::HeloPending;
+        self.helo_sent = true;
+        self.phase = if self.helo_received {
+            Phase::Active
+        } else {
+            Phase::HeloPending
+        };
         if self.role == Role::Initiator && self.manifest.is_some() {
             actions.extend(self.send_manifest_action());
+        }
+        if self.helo_received {
+            actions.extend(self.on_both_helos());
         }
         actions
     }
 
     /// Send the MANIFEST if the channel opened before files were set.
     pub fn send_manifest_if_pending(&mut self) -> Vec<Action> {
-        if self.role == Role::Initiator && self.phase != Phase::Paired && !self.manifest_sent {
+        if self.role == Role::Initiator
+            && !self.is_terminal()
+            && self.phase != Phase::Paired
+            && !self.manifest_sent
+        {
             self.manifest_sent = true;
             self.send_manifest_action()
         } else {
@@ -878,6 +1002,12 @@ impl Session {
     /// Feed one complete wire message (as received on the DataChannel).
     /// Decrypts with the rx counter, decodes, advances the state machine.
     pub fn on_frame(&mut self, wire: &[u8]) -> Result<Vec<Action>> {
+        // Terminal phases are absorbing, before anything else: a late or
+        // replayed frame — even one that fails to decrypt — must not revive
+        // or extend a finished/failed session.
+        if self.is_terminal() {
+            return Ok(vec![]);
+        }
         if wire.len() < crate::FRAME_HEADER_LEN {
             return err(ErrorCode::ProtoMalformed, "frame shorter than header");
         }
@@ -906,11 +1036,6 @@ impl Session {
     }
 
     fn handle_frame(&mut self, frame: Frame) -> Result<Vec<Action>> {
-        // Terminal phases are absorbing: no frame (a replayed HELO above all)
-        // may revive or extend a finished/failed session.
-        if matches!(self.phase, Phase::Done | Phase::Failed) {
-            return Ok(vec![]);
-        }
         // First frame from the peer must be HELO.
         if !self.helo_received {
             let Frame::Hello {
@@ -963,14 +1088,14 @@ impl Session {
             } => self.on_chunk(file, index, gzip, data),
             Frame::Bitmap { file, runs } => self.on_bitmap(file, runs),
             Frame::Pause { file } => {
-                if self.set_paused(file, true) {
+                if self.set_paused_peer(file, true) {
                     Ok(vec![Action::SaveState])
                 } else {
                     Ok(vec![])
                 }
             }
             Frame::Resume { file } => {
-                if self.set_paused(file, false) {
+                if self.set_paused_peer(file, false) {
                     Ok(vec![Action::SaveState])
                 } else {
                     Ok(vec![])
@@ -980,8 +1105,14 @@ impl Session {
             Frame::Receipt(r) => self.on_receipt(r),
             Frame::Text(t) => Ok(vec![Action::EmitText(t)]),
             Frame::Error { code, msg } => {
+                // The peer's code is its claim, not our diagnosis: it can
+                // announce any code with any text. Surfaced as the local
+                // PEER_CANCEL (no new wire code), the claim prefixed.
                 self.phase = Phase::Failed;
-                Ok(vec![Action::Fail { code, msg }])
+                Ok(vec![Action::Fail {
+                    code: ErrorCode::PeerCancel,
+                    msg: format!("peer reported {code}: {msg}"),
+                }])
             }
             Frame::Done { file } => self.on_done(file),
             Frame::Bye => self.on_bye(),
@@ -1004,21 +1135,39 @@ impl Session {
             self.phase = Phase::Failed;
             return Ok(self.fail_pair(ErrorCode::SecHelloMismatch, "HELO fingerprint mismatch"));
         }
+        // A repeated HELO (the peer announces on every channel, or the
+        // frame was re-delivered) is re-verified above and then ignored:
+        // the first one already produced everything it triggers.
+        if self.helo_received {
+            return Ok(vec![]);
+        }
         self.peer_caps = caps;
         self.helo_received = true;
         self.phase = Phase::Active;
         let mut actions = vec![Action::SaveState];
-        if self.resumed {
-            if self.role == Role::Responder {
-                actions.extend(self.on_resume_handshake());
-            } else if self.all_files_settled_initiator() && !self.live_session() {
-                // R1: a restored initiator that already holds every receipt
-                // has nothing left to send or wait for
-                self.phase = Phase::Done;
-                actions.push(Action::SessionDone);
-            }
+        // Our HELO leads: the resume handshake only goes out once it has
+        // (any frame of ours before HELO fails the peer's first-frame check)
+        if self.helo_sent {
+            actions.extend(self.on_both_helos());
         }
         Ok(actions)
+    }
+
+    /// Both HELOs are in (ours sent, the peer's received): what the peer's
+    /// HELO triggers on a resumed connection, exactly once.
+    fn on_both_helos(&mut self) -> Vec<Action> {
+        if self.resumed
+            && self.role == Role::Initiator
+            && self.all_files_settled_initiator()
+            && !self.live_session()
+        {
+            // R1: a restored initiator that already holds every receipt
+            // has nothing left to send or wait for
+            self.phase = Phase::Done;
+            vec![Action::SessionDone]
+        } else {
+            self.on_resume_handshake()
+        }
     }
 
     fn fail_pair(&mut self, code: ErrorCode, msg: &str) -> Vec<Action> {
@@ -1068,7 +1217,12 @@ impl Session {
             self.phase = Phase::Failed;
             return Ok(self.fail_pair(ErrorCode::ProtoMalformed, "MANIFEST changed mid-session"));
         }
-        if m.sid != hex::encode(self.sid) || m.epoch != self.epoch {
+        // The manifest travels AEAD-authenticated under the current epoch
+        // key, so its epoch is informational: it records when the manifest
+        // was built. A resumed initiator re-sends the original (older
+        // epoch) manifest, also to a receiver that joins fresh; only an
+        // epoch ahead of ours cannot be honest.
+        if m.sid != hex::encode(self.sid) || m.epoch > self.epoch {
             self.phase = Phase::Failed;
             return Ok(self.fail_pair(ErrorCode::ProtoMalformed, "MANIFEST sid/epoch mismatch"));
         }
@@ -1086,7 +1240,10 @@ impl Session {
             return Ok(self.fail_pair(ErrorCode::ProtoMalformed, "manifest mixes chunk sizes"));
         }
         self.chunk_size = first.chunk_size;
-        self.set_manifest(m)?;
+        if let Err(e) = self.set_manifest(m, &[]) {
+            self.phase = Phase::Failed;
+            return Ok(self.fail_pair(e.code(), e.msg()));
+        }
         Ok(vec![Action::SaveState])
     }
 
@@ -1214,6 +1371,15 @@ impl Session {
         gzip: bool,
         data: Vec<u8>,
     ) -> Result<Vec<Action>> {
+        // only the responder receives file data: a receiver must not be
+        // able to make the initiator write chunks, hash or issue receipts
+        if self.role != Role::Responder {
+            self.phase = Phase::Failed;
+            return Ok(self.fail_pair(
+                ErrorCode::ProtoMalformed,
+                "initiator must not receive CHUNK",
+            ));
+        }
         let Some(entry) = self.manifest.as_ref().and_then(|m| m.file(file).cloned()) else {
             self.phase = Phase::Failed;
             return Ok(self.fail_pair(
@@ -1221,9 +1387,9 @@ impl Session {
                 &format!("CHUNK for unknown file {file}"),
             ));
         };
-        if self.retired.contains(&file) {
-            // in-flight/cross-channel traffic for a removed file: keep the
-            // retained copy as-is, never hash or verify it
+        if !self.id_live(file) {
+            // in-flight/cross-channel traffic for a removed or cancelled
+            // file: keep what is there as-is, never write, hash or verify
             return Ok(vec![]);
         }
         if index >= entry.chunks {
@@ -1303,6 +1469,11 @@ impl Session {
     }
 
     fn on_done(&mut self, file: u16) -> Result<Vec<Action>> {
+        // only the responder receives DONE (see on_chunk)
+        if self.role != Role::Responder {
+            self.phase = Phase::Failed;
+            return Ok(self.fail_pair(ErrorCode::ProtoMalformed, "initiator must not receive DONE"));
+        }
         let Some(entry) = self.manifest.as_ref().and_then(|m| m.file(file).cloned()) else {
             self.phase = Phase::Failed;
             return Ok(self.fail_pair(
@@ -1310,7 +1481,7 @@ impl Session {
                 &format!("DONE for unknown file {file}"),
             ));
         };
-        if self.retired.contains(&file) {
+        if !self.id_live(file) {
             return Ok(vec![]);
         }
         if self.file_mut(file).expect("file state").file_done {
@@ -1328,11 +1499,15 @@ impl Session {
         }
         let f = self.file_mut(file).expect("file state");
         let full = f.have_ones >= entry.chunks;
+        // a repeated DONE changes nothing: the claim is already on record
+        let first = !f.done_claimed;
         f.done_claimed = true;
         if full || entry.chunks == 0 {
             Ok(self.start_hash(file))
-        } else {
+        } else if first {
             Ok(vec![Action::SaveState])
+        } else {
+            Ok(vec![])
         }
     }
 
@@ -1373,8 +1548,14 @@ impl Session {
         let digest: [u8; 32] = h.finalize().into();
         let hex_digest = hex::encode(digest);
         let verified = hex_digest == entry.sha256.to_lowercase();
+        // Terminal phases are absorbing: a hash that completes after the
+        // session ended still settles the file locally (the glue finalizes
+        // or discards it), but nothing is sent and the phase does not move.
+        let terminal = self.is_terminal();
         if !verified {
-            self.phase = Phase::Failed;
+            if !terminal {
+                self.phase = Phase::Failed;
+            }
             return Ok(vec![Action::Fail {
                 code: ErrorCode::HashMismatch,
                 msg: format!(
@@ -1384,8 +1565,6 @@ impl Session {
             }]);
         }
         let ts = now_ts();
-        let k_receipt = self.k_receipt.as_ref().expect("keys").clone();
-        let k_pf = self.k_pf.as_ref().expect("keys").clone();
         let sid_hex = hex::encode(self.sid);
         let pake1 = self.pake1_b64.clone();
         let pake2 = self.pake2_b64.clone();
@@ -1394,32 +1573,36 @@ impl Session {
             f.file_done = true;
             f.verified = true;
         }
-        let mac = crate::receipt::receipt_mac(&k_receipt, file, &hex_digest, entry.size, ts);
-        let macpf = crate::receipt::receipt_mac_pf(&k_pf, file, &hex_digest, entry.size, ts);
-        let msg = ReceiptMsg {
+        let mut actions = vec![Action::FileDone {
             file,
-            sha256: hex_digest.clone(),
-            bytes: entry.size,
-            ts,
-            mac,
-        };
-        let receipt = Receipt::from_msg(&msg, &sid_hex, &pake1, &pake2, &macpf);
-        {
-            let f = self.file_mut(file).expect("file state");
-            f.receipt_sent = true;
-            f.receipt = Some(msg.clone());
-        }
-        let mut actions = vec![
-            Action::FileDone {
+            sha256: digest,
+            verified: true,
+        }];
+        // the receipt's MACs need the pairing keys, which a session that
+        // failed closed no longer holds
+        if let (Some(k_receipt), Some(k_pf)) = (self.k_receipt.as_ref(), self.k_pf.as_ref()) {
+            let mac = crate::receipt::receipt_mac(k_receipt, file, &hex_digest, entry.size, ts);
+            let macpf = crate::receipt::receipt_mac_pf(k_pf, file, &hex_digest, entry.size, ts);
+            let msg = ReceiptMsg {
                 file,
-                sha256: digest,
-                verified: true,
-            },
-            Action::Receipt(receipt),
-        ];
-        actions.push(self.send(Frame::Receipt(msg)));
+                sha256: hex_digest.clone(),
+                bytes: entry.size,
+                ts,
+                mac,
+            };
+            let receipt = Receipt::from_msg(&msg, &sid_hex, &pake1, &pake2, &macpf);
+            {
+                let f = self.file_mut(file).expect("file state");
+                f.receipt_sent = !terminal;
+                f.receipt = Some(msg.clone());
+            }
+            actions.push(Action::Receipt(receipt));
+            if !terminal {
+                actions.push(self.send(Frame::Receipt(msg)));
+            }
+        }
         actions.push(Action::SaveState);
-        if self.all_files_settled_receiver() && !self.live_session() {
+        if !terminal && self.all_files_settled_receiver() && !self.live_session() {
             self.phase = Phase::Done;
             actions.push(Action::SessionDone);
         }
@@ -1571,6 +1754,9 @@ impl Session {
         index: u64,
         bytes: &[u8],
     ) -> Result<(Vec<u8>, Vec<Action>)> {
+        if self.is_terminal() {
+            return err(ErrorCode::ProtoMalformed, "session not active");
+        }
         if self.role != Role::Initiator {
             return err(
                 ErrorCode::ProtoMalformed,
@@ -1707,12 +1893,19 @@ impl Session {
         }
         let verified =
             r.sha256.to_lowercase() == entry.sha256.to_lowercase() && r.bytes == entry.size;
-        let digest_bytes = hex::decode(&r.sha256).map_err(|_| {
-            crate::error::Error::new(ErrorCode::ProtoMalformed, "receipt sha256 not hex")
-        })?;
-        let digest: [u8; 32] = digest_bytes.try_into().map_err(|_| {
-            crate::error::Error::new(ErrorCode::ProtoMalformed, "receipt sha256 must be 32 bytes")
-        })?;
+        // a receipt the peer authenticated but cannot be parsed fails the
+        // session closed, like every other malformed frame
+        let digest_bytes = match hex::decode(&r.sha256) {
+            Ok(d) => d,
+            Err(_) => {
+                self.phase = Phase::Failed;
+                return Ok(self.fail_pair(ErrorCode::ProtoMalformed, "RECEIPT sha256 not hex"));
+            }
+        };
+        let Ok(digest) = <[u8; 32]>::try_from(digest_bytes.as_slice()) else {
+            self.phase = Phase::Failed;
+            return Ok(self.fail_pair(ErrorCode::ProtoMalformed, "RECEIPT sha256 must be 32 bytes"));
+        };
         let k_pf = self.k_pf.as_ref().expect("keys").clone();
         let macpf =
             crate::receipt::receipt_mac_pf(&k_pf, r.file, &r.sha256.to_lowercase(), r.bytes, r.ts);
@@ -1777,7 +1970,10 @@ impl Session {
             self.phase = Phase::Failed;
             return Ok(self.fail_pair(ErrorCode::ProtoMalformed, "CANCEL for unknown file"));
         }
-        self.cancelled.insert(file);
+        // a repeated CANCEL changes nothing: no snapshot, no second Done
+        if !self.cancelled.insert(file) {
+            return Ok(vec![]);
+        }
         if (self.all_files_settled_receiver() || self.all_files_settled_initiator())
             && !self.live_session()
         {
@@ -1787,13 +1983,21 @@ impl Session {
         Ok(vec![Action::SaveState])
     }
 
-    /// Local pause (emits PAUSE to the peer). `file` or FILE_ALL.
+    /// Local pause (emits PAUSE to the peer). `file` or FILE_ALL. The ids
+    /// are remembered as locally paused: a peer RESUME never lifts them.
+    /// A no-op once the session has ended.
     pub fn pause(&mut self, file: u16) -> Vec<Action> {
-        self.set_paused(file, true);
-        vec![self.send(Frame::Pause { file }), Action::SaveState]
+        if self.is_terminal() {
+            return vec![];
+        }
+        let changed = self.set_paused_local(file, true);
+        let mut actions = vec![self.send(Frame::Pause { file })];
+        if changed {
+            actions.push(Action::SaveState);
+        }
+        actions
     }
 
-    /// Local resume (emits RESUME to the peer).
     /// Debug/diagnostic snapshot (no key material).
     pub fn debug_json(&self) -> String {
         let phase = match self.phase {
@@ -1827,6 +2031,7 @@ impl Session {
             "done": self.is_done(),
             "failed": self.is_failed(),
             "paused": self.paused.iter().copied().collect::<Vec<_>>(),
+            "pausedLocal": self.paused_local.iter().copied().collect::<Vec<_>>(),
             "cancelled": self.cancelled.iter().copied().collect::<Vec<_>>(),
             "retired": self.retired.iter().copied().collect::<Vec<_>>(),
             "files": files,
@@ -1834,30 +2039,78 @@ impl Session {
         .to_string()
     }
 
+    /// Local resume (emits RESUME to the peer). Clears the pause however
+    /// it was set, locally or by the peer. A no-op once the session ended.
     pub fn resume(&mut self, file: u16) -> Vec<Action> {
-        self.set_paused(file, false);
-        vec![self.send(Frame::Resume { file }), Action::SaveState]
+        if self.is_terminal() {
+            return vec![];
+        }
+        let changed = self.set_paused_local(file, false);
+        let mut actions = vec![self.send(Frame::Resume { file })];
+        if changed {
+            actions.push(Action::SaveState);
+        }
+        actions
     }
 
-    fn set_paused(&mut self, file: u16, on: bool) -> bool {
-        let before = self.paused.len();
+    /// Ids of the files in the manifest right now — what FILE_ALL means at
+    /// this moment. Files appended later are not covered by an earlier
+    /// FILE_ALL: the sender asks again.
+    fn current_file_ids(&self) -> impl Iterator<Item = u16> + '_ {
+        self.files.iter().map(|f| f.id)
+    }
+
+    /// Local API pause (`on`) / resume of `file` (or every current file for
+    /// FILE_ALL). A local pause is remembered in `paused_local`, which
+    /// only a local resume clears. Returns true when either set changed.
+    fn set_paused_local(&mut self, file: u16, on: bool) -> bool {
+        let before = (self.paused.len(), self.paused_local.len());
         if file == FILE_ALL {
             if on {
-                let ids: Vec<u16> = self.files.iter().map(|f| f.id).collect();
-                self.paused.extend(ids);
+                let ids: Vec<u16> = self.current_file_ids().collect();
+                self.paused.extend(ids.iter().copied());
+                self.paused_local.extend(ids);
             } else {
                 self.paused.clear();
+                self.paused_local.clear();
             }
         } else if on {
             self.paused.insert(file);
+            self.paused_local.insert(file);
         } else {
+            self.paused.remove(&file);
+            self.paused_local.remove(&file);
+        }
+        (self.paused.len(), self.paused_local.len()) != before
+    }
+
+    /// Peer PAUSE (`on`) / RESUME of `file` (or every current file for
+    /// FILE_ALL). A peer RESUME never lifts a pause the local API asked
+    /// for. Returns true when the effective pause set changed.
+    fn set_paused_peer(&mut self, file: u16, on: bool) -> bool {
+        let before = self.paused.len();
+        if on {
+            if file == FILE_ALL {
+                let ids: Vec<u16> = self.current_file_ids().collect();
+                self.paused.extend(ids);
+            } else {
+                self.paused.insert(file);
+            }
+        } else if file == FILE_ALL {
+            let local: Vec<u16> = self.paused_local.iter().copied().collect();
+            self.paused = local.into_iter().collect();
+        } else if !self.paused_local.contains(&file) {
             self.paused.remove(&file);
         }
         self.paused.len() != before
     }
 
     /// Local cancel: clean close (SessionDone, no error). Emits CANCEL.
+    /// A no-op once the session has ended.
     pub fn cancel(&mut self, file: u16) -> Vec<Action> {
+        if self.is_terminal() {
+            return vec![];
+        }
         if file == FILE_ALL {
             let ids: Vec<u16> = self.files.iter().map(|f| f.id).collect();
             self.cancelled.extend(ids);
@@ -1970,12 +2223,6 @@ impl Session {
                             format!("append_files: supersedes unknown file {target}"),
                         )
                     })?;
-                if self.retired.contains(&target) {
-                    return err(
-                        ErrorCode::PathRejected,
-                        "append_files: supersedes a retired file",
-                    );
-                }
                 if self.cancelled.contains(&target) {
                     return err(
                         ErrorCode::PathRejected,
@@ -2002,7 +2249,7 @@ impl Session {
             .total
             .saturating_add(entries.iter().map(|e| e.size).sum::<u64>());
         extended.files.extend(entries.iter().cloned());
-        extended.validate()?;
+        extended.validate_live(&self.retired_ids())?;
         // R2: the extended manifest must stay within the wire cap
         if serialized_len(&extended) > MANIFEST_MAX_BYTES {
             return err(ErrorCode::PathRejected, "manifest too large");
@@ -2104,13 +2351,6 @@ impl Session {
                         &format!("APPEND supersedes unknown file {target}"),
                     ));
                 };
-                if self.retired.contains(&target) {
-                    self.phase = Phase::Failed;
-                    return Ok(self.fail_pair(
-                        ErrorCode::ProtoMalformed,
-                        "APPEND supersedes a retired file",
-                    ));
-                }
                 if self.cancelled.contains(&target) {
                     self.phase = Phase::Failed;
                     return Ok(self.fail_pair(
@@ -2132,7 +2372,7 @@ impl Session {
             .total
             .saturating_add(entries.iter().map(|e| e.size).sum::<u64>());
         extended.files.extend(entries.iter().cloned());
-        if let Err(e) = extended.validate() {
+        if let Err(e) = extended.validate_live(&self.retired_ids()) {
             self.phase = Phase::Failed;
             return Ok(self.fail_pair(e.code(), e.msg()));
         }
@@ -2338,10 +2578,12 @@ impl Session {
             ctrl_seq: 0,
             phase: Phase::Paired,
             helo_received: false,
+            helo_sent: false,
             manifest_sent: false,
             manifest: None,
             files: vec![],
             paused: BTreeSet::new(),
+            paused_local: BTreeSet::new(),
             cancelled: BTreeSet::new(),
             retired: BTreeSet::new(),
             resumed: false,
@@ -2362,6 +2604,48 @@ impl Session {
                 "operation not allowed for this role",
             )
         }
+    }
+
+    /// Every pairing/resume entry point funnels through this: an error
+    /// fails the session closed (phase Failed, every key dropped), so a
+    /// half-finished pairing can neither send under the previous pairing's
+    /// keys nor pass for a live session.
+    fn pairing<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let out = f(self);
+        if out.is_err() {
+            self.fail_closed();
+        }
+        out
+    }
+
+    fn fail_closed(&mut self) {
+        self.phase = Phase::Failed;
+        self.pake = None;
+        self.drop_keys();
+    }
+
+    /// Forget every key: on a failed pairing (fail closed) and on drop.
+    fn drop_keys(&mut self) {
+        self.k_root = None;
+        self.k_tx = None;
+        self.k_rx = None;
+        self.k_confirm = None;
+        self.k_receipt = None;
+        self.k_pf = None;
+    }
+
+    /// Done and Failed are absorbing: nothing revives or extends them.
+    fn is_terminal(&self) -> bool {
+        matches!(self.phase, Phase::Done | Phase::Failed)
+    }
+
+    /// Neither cancelled nor retired (M4): still part of the transfer.
+    fn id_live(&self, id: u16) -> bool {
+        !self.cancelled.contains(&id) && !self.retired.contains(&id)
+    }
+
+    fn retired_ids(&self) -> Vec<u16> {
+        self.retired.iter().copied().collect()
     }
 
     fn pair_start(&mut self, offer_sdp: &str) -> Result<()> {
@@ -2496,9 +2780,17 @@ impl Session {
         self.rx_counter = 0;
         self.ctrl_seq = 0;
         self.helo_received = false;
+        // a re-paired link announces itself again: `helo_sent` gates
+        // on_channel_open, and a stale `true` would silence the HELO (the
+        // peer then fails on the first frame that is not one)
+        self.helo_sent = false;
         self.chunks_since_save = 0;
         self.hashers.clear();
         self.manifest_rx = None;
+        // Flow control from the peer belonged to the link that is gone: a
+        // re-pairing starts unpaused, or a sender paused by a receiver that
+        // dropped would never stream again. Pauses the local user chose stay.
+        self.paused.retain(|id| self.paused_local.contains(id));
         // sender: this epoch re-sends anything not acked; coverage is
         // recomputed from the receiver-confirmed bitmap only
         for f in &mut self.files {
@@ -2552,6 +2844,7 @@ impl Session {
                 })
                 .collect(),
             paused: self.paused.iter().copied().collect(),
+            paused_local: self.paused_local.iter().copied().collect(),
             cancelled: self.cancelled.iter().copied().collect(),
             retired: self.retired.iter().copied().collect(),
         };
@@ -2598,10 +2891,12 @@ impl Session {
             ctrl_seq: snap.ctrl_seq,
             phase: Phase::Paired,
             helo_received: false,
+            helo_sent: false,
             manifest_sent: false,
             manifest: None,
             files: vec![],
             paused: snap.paused.into_iter().collect(),
+            paused_local: snap.paused_local.into_iter().collect(),
             cancelled: snap.cancelled.into_iter().collect(),
             retired: snap.retired.into_iter().collect(),
             resumed: snap.resumed,
@@ -2612,9 +2907,9 @@ impl Session {
             manifest_rx: None,
         };
         if let Some(m) = &snap.manifest {
-            m.validate()?;
+            let retired = s.retired_ids();
             let manifest = m.clone();
-            s.set_manifest(manifest).map_err(|e| {
+            s.set_manifest(manifest, &retired).map_err(|e| {
                 Error::new(
                     ErrorCode::StorageFailed,
                     format!("bad snapshot: {}", e.msg()),
@@ -2624,20 +2919,27 @@ impl Session {
         for fs in snap.files {
             if let Some(f) = s.files.iter_mut().find(|f| f.id == fs.id) {
                 let want = f.have.len();
+                // validated before anything is allocated: a corrupt length
+                // or run list comes back as an error, never an abort/OOM
                 let to_bitmap = |b: &BitmapJson| {
-                    let bitmap = b.to_bitmap().map_err(|e| {
-                        crate::error::Error::new(
-                            ErrorCode::StorageFailed,
-                            format!("bad snapshot bitmap: {e}"),
-                        )
-                    })?;
-                    if bitmap.len() != want {
+                    if b.len != want {
                         return Err(crate::error::Error::new(
                             ErrorCode::StorageFailed,
                             "snapshot bitmap length does not match the manifest",
                         ));
                     }
-                    Ok(bitmap)
+                    if b.runs.len() as u64 > want {
+                        return Err(crate::error::Error::new(
+                            ErrorCode::StorageFailed,
+                            "snapshot bitmap has more runs than bits",
+                        ));
+                    }
+                    b.to_bitmap().map_err(|e| {
+                        crate::error::Error::new(
+                            ErrorCode::StorageFailed,
+                            format!("bad snapshot bitmap: {e}"),
+                        )
+                    })
                 };
                 if let Some(b) = &fs.sent {
                     f.sent = to_bitmap(b)?;
@@ -2659,14 +2961,12 @@ impl Session {
                 f.gzip = fs.gzip;
                 f.receipt = fs.receipt;
                 f.have_ones = f.have.count_ones();
-                f.covered_ones = 0;
+                // covered = acked | sent, word-wise
+                let mut covered = Bitmap::new(want);
+                let from_acked = covered.or_counted(&f.acked);
+                f.covered_ones = from_acked + covered.or_counted(&f.sent);
+                f.covered = covered;
                 f.cursor = 0;
-                for i in 0..f.covered.len() {
-                    if f.acked.get(i) || f.sent.get(i) {
-                        f.covered.set(i, true);
-                        f.covered_ones += 1;
-                    }
-                }
             }
         }
         Ok(s)
@@ -2794,7 +3094,7 @@ impl Session {
 
     /// Neither cancelled nor retired (M4): still part of the transfer.
     fn file_live(&self, f: &FileState) -> bool {
-        !self.cancelled.contains(&f.id) && !self.retired.contains(&f.id)
+        self.id_live(f.id)
     }
 
     fn file_mut(&mut self, id: u16) -> Option<&mut FileState> {
@@ -2809,12 +3109,7 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         self.passphrase.zeroize();
-        self.k_root = None;
-        self.k_tx = None;
-        self.k_rx = None;
-        self.k_confirm = None;
-        self.k_receipt = None;
-        self.k_pf = None;
+        self.drop_keys();
         self.offer_sdp.zeroize();
         self.answer_sdp.zeroize();
     }

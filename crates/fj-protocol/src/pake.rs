@@ -130,10 +130,9 @@ impl PakeSide {
 /// bounds guesses against one session only).
 pub const LIMITER_GLOBAL_FAILURES: u32 = 30;
 pub const LIMITER_GLOBAL_WINDOW_MS: u64 = 3_600_000;
-/// Per-sid entries kept before the map is reset (memory bound).
+/// Per-sid entries kept before the least-failed one is evicted (memory
+/// bound; the global window keeps the map far below it in practice).
 const LIMITER_MAX_ENTRIES: usize = 1024;
-
-/// Wall clock in milliseconds; `Instant` is not available on
 /// wasm32-unknown-unknown, and `js_sys` already backs receipts there.
 fn now_ms() -> u64 {
     #[cfg(target_arch = "wasm32")]
@@ -149,12 +148,31 @@ fn now_ms() -> u64 {
     }
 }
 
+/// Failures recorded for one sid inside the current window.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct SidFailures {
+    count: u32,
+    /// Wall clock (ms) of the last failure. The entry expires once it is
+    /// older than the global window: an old failure neither counts against
+    /// its sid nor holds a map slot.
+    last_ms: u64,
+}
+
+impl SidFailures {
+    fn expired(&self, now: u64) -> bool {
+        now.saturating_sub(self.last_ms) >= LIMITER_GLOBAL_WINDOW_MS
+    }
+}
+
 /// In-memory, per-sid failed-PAKE counter for the receiver side.
 #[derive(Default)]
 pub struct AttemptLimiter {
-    failures: HashMap<[u8; 16], u32>,
+    failures: HashMap<[u8; 16], SidFailures>,
     global_failures: u32,
     window_start: Option<u64>,
+    /// TEST only: a fixed clock (ms) replacing the wall clock.
+    #[cfg(feature = "test-util")]
+    clock_for_test: Option<u64>,
 }
 
 impl AttemptLimiter {
@@ -162,11 +180,41 @@ impl AttemptLimiter {
         Self::default()
     }
 
-    /// Refuses without recording; call before starting a pairing.
+    /// TEST only (`test-util` feature): pin the limiter's clock, in
+    /// milliseconds since the epoch, so window expiry can be exercised.
+    #[cfg(feature = "test-util")]
+    pub fn set_clock_for_test(&mut self, now_ms: u64) {
+        self.clock_for_test = Some(now_ms);
+    }
+
+    fn now_ms(&self) -> u64 {
+        #[cfg(feature = "test-util")]
+        if let Some(t) = self.clock_for_test {
+            return t;
+        }
+        now_ms()
+    }
+
+    /// Failures that still count against `sid`, and the global failures of
+    /// the current window.
+    fn counts(&self, sid: &[u8; 16], now: u64) -> (u32, u32) {
+        let per_sid = self
+            .failures
+            .get(sid)
+            .filter(|e| !e.expired(now))
+            .map_or(0, |e| e.count);
+        let global = match self.window_start {
+            Some(t) if now.saturating_sub(t) < LIMITER_GLOBAL_WINDOW_MS => self.global_failures,
+            _ => 0,
+        };
+        (per_sid, global)
+    }
+
+    /// Refuses without recording; call before starting a pairing. Counts
+    /// that expired with the window do not refuse.
     pub fn check(&self, sid: &[u8; 16]) -> Result<()> {
-        if self.failures.get(sid).copied().unwrap_or(0) >= PAKE_ATTEMPT_LIMIT
-            || self.global_failures >= LIMITER_GLOBAL_FAILURES
-        {
+        let (per_sid, global) = self.counts(sid, self.now_ms());
+        if per_sid >= PAKE_ATTEMPT_LIMIT || global >= LIMITER_GLOBAL_FAILURES {
             return err(
                 ErrorCode::SecAttemptLimit,
                 "too many failed pairing attempts; refusing",
@@ -178,7 +226,7 @@ impl AttemptLimiter {
     /// Records a failed attempt for `sid`. Returns `Err(SEC_ATTEMPT_LIMIT)`
     /// when the limit is reached (the session must be refused and closed).
     pub fn record_failure(&mut self, sid: &[u8; 16]) -> Result<()> {
-        let now = now_ms();
+        let now = self.now_ms();
         let fresh_window = match self.window_start {
             Some(t) => now.saturating_sub(t) >= LIMITER_GLOBAL_WINDOW_MS,
             None => true,
@@ -188,13 +236,25 @@ impl AttemptLimiter {
             self.global_failures = 0;
         }
         self.global_failures = self.global_failures.saturating_add(1);
+        self.failures.retain(|_, e| !e.expired(now));
         if !self.failures.contains_key(sid) && self.failures.len() >= LIMITER_MAX_ENTRIES {
-            // bounded memory; the global window still bounds guessing
-            self.failures.clear();
+            // Full (a clock that does not advance). Never wipe the map: a
+            // peer rotating sids would reset its target's count. Drop the
+            // entry least likely to matter — the fewest failures, oldest
+            // first — so a sid near its limit is never the one evicted.
+            if let Some(oldest) = self
+                .failures
+                .iter()
+                .min_by_key(|(_, e)| (e.count, e.last_ms))
+                .map(|(k, _)| *k)
+            {
+                self.failures.remove(&oldest);
+            }
         }
-        let n = self.failures.entry(*sid).or_insert(0);
-        *n = n.saturating_add(1);
-        if *n >= PAKE_ATTEMPT_LIMIT || self.global_failures >= LIMITER_GLOBAL_FAILURES {
+        let e = self.failures.entry(*sid).or_default();
+        e.count = e.count.saturating_add(1);
+        e.last_ms = now;
+        if e.count >= PAKE_ATTEMPT_LIMIT || self.global_failures >= LIMITER_GLOBAL_FAILURES {
             err(
                 ErrorCode::SecAttemptLimit,
                 "too many failed pairing attempts for this session id",
@@ -204,8 +264,9 @@ impl AttemptLimiter {
         }
     }
 
+    /// Failures recorded for `sid` inside the current window.
     pub fn failures(&self, sid: &[u8; 16]) -> u32 {
-        self.failures.get(sid).copied().unwrap_or(0)
+        self.counts(sid, self.now_ms()).0
     }
 
     pub fn clear(&mut self, sid: &[u8; 16]) {
