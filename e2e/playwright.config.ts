@@ -8,7 +8,7 @@ export default defineConfig({
   workers: 1,
   retries: 0,
   reporter: [['list']],
-  use: { baseURL: 'http://localhost:4173' },
+  use: { baseURL: 'http://localhost:4173', trace: 'retain-on-failure' },
   projects: [
     {
       name: 'chromium',

@@ -5,17 +5,18 @@
 // step with the core's 256-chunk snapshot cadence: interrupt once the second
 // file is under way, reload, and check that every chunk the stored snapshot
 // claims is really on disk — then resume and verify both files.
+import { setTimeout as sleep } from 'node:timers/promises';
 import { test, expect } from '@playwright/test';
 import {
   attachRandomFiles,
   expectVerifiedFile,
   fj,
   idbGet,
-  opfsRead,
+  opfsSha256,
+  opfsSlice,
   prngFill,
   receiverProcess,
   senderAccept,
-  sha256Hex,
   startReceiver,
   startSender,
   waitForBlob1,
@@ -77,7 +78,7 @@ test('two files: reload mid-transfer keeps the snapshot in step with disk, resum
 
   // the first file is complete and committed; the second is partial
   const dir = `filejaunt-${sid}`;
-  expect(sha256Hex((await opfsRead(receiver, `${dir}/first-odd.bin`))!)).toBe(shaA);
+  expect(await opfsSha256(receiver, `${dir}/first-odd.bin`)).toBe(shaA);
 
   const record = JSON.parse((await idbGet(receiver, sid)) ?? 'null') as { snapshot: string } | null;
   expect(record?.snapshot, 'snapshot of the interrupted session').toBeTruthy();
@@ -87,10 +88,9 @@ test('two files: reload mid-transfer keeps the snapshot in step with disk, resum
   // boundary (128 chunks), and its bytes must be on disk, not lost with the page
   const lastHave = second.have.runs.reduce((m, [start, len]) => Math.max(m, start + len - 1), -1);
   expect(lastHave).toBeGreaterThan(128);
-  const disk = (await opfsRead(receiver, `${dir}/${SECOND.name}`))!;
   const expected = prngFill(SECOND.seed, SECOND.size);
   for (const index of [0, 127, 128, lastHave - 1, lastHave]) {
-    const got = disk.subarray(index * CHUNK, index * CHUNK + CHUNK);
+    const got = (await opfsSlice(receiver, `${dir}/${SECOND.name}`, index * CHUNK, CHUNK))!;
     expect(got.equals(expected.subarray(index * CHUNK, index * CHUNK + CHUNK)), `chunk ${index} on disk`).toBe(true);
   }
 
@@ -104,8 +104,27 @@ test('two files: reload mid-transfer keeps the snapshot in step with disk, resum
   const blobOut2 = await receiverProcess(receiver, blob1b, passphrase);
   await senderAccept(sender, blobOut2);
 
-  await expectVerifiedFile(receiver, 0, shaA, 300_000);
-  await expectVerifiedFile(receiver, 1, shaB, 300_000);
+  // either side failing surfaces here with both logs: a dead end-to-end run
+  // is otherwise only "the row never turned verified"
+  const deadline = Date.now() + 170_000;
+  for (;;) {
+    const [rh, sh] = await Promise.all([fj(receiver), fj(sender)]);
+    if (rh.files[0]?.verified && rh.files[1]?.verified) break;
+    const dead = rh.state === 'failed' || sh.state === 'failed';
+    if (dead || Date.now() > deadline) {
+      const [rl, sl] = await Promise.all([
+        receiver.evaluate(() => document.querySelector('#log')?.textContent ?? ''),
+        sender.evaluate(() => document.querySelector('#log')?.textContent ?? ''),
+      ]);
+      throw new Error(
+        `resume did not verify both files (receiver ${rh.state}, sender ${sh.state})` +
+          `\n--- receiver ---\n${rl}\n--- sender ---\n${sl}`,
+      );
+    }
+    await sleep(250);
+  }
+  await expectVerifiedFile(receiver, 0, shaA, 10_000);
+  await expectVerifiedFile(receiver, 1, shaB, 10_000);
   const hook = await fj(receiver);
   expect(hook.resumedChunks).toBeGreaterThan(0);
   expect(hook.files[0].sha256).toBe(shaA);

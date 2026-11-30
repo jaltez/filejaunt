@@ -217,6 +217,50 @@ export async function opfsRead(page: Page, path: string): Promise<Buffer | null>
   return bytes && Buffer.from(bytes);
 }
 
+/** SHA-256 (hex) of a file in the page's private storage, digested in the
+ *  page: a 24 MiB file must never cross the protocol as a JSON number[]. */
+export async function opfsSha256(page: Page, path: string): Promise<string | null> {
+  return page.evaluate(async (path) => {
+    const root = await (navigator.storage as unknown as OpfsRoot).getDirectory();
+    let dir = root;
+    const parts = path.split('/');
+    const name = parts.pop() ?? '';
+    try {
+      for (const part of parts) dir = await dir.getDirectoryHandle(part);
+      const file = await (await dir.getFileHandle(name)).getFile();
+      const digest = await crypto.subtle.digest('SHA-256', await file.arrayBuffer());
+      return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+    } catch (e) {
+      if ((e as DOMException).name === 'NotFoundError') return null;
+      throw e;
+    }
+  }, path);
+}
+
+/** Bytes [offset, offset+len) of a file in the page's private storage (chunk
+ *  slices only: the caller checks what a snapshot claims without pulling the
+ *  whole file across the protocol). */
+export async function opfsSlice(page: Page, path: string, offset: number, len: number): Promise<Buffer | null> {
+  const bytes = await page.evaluate(
+    async ({ path, offset, len }) => {
+      const root = await (navigator.storage as unknown as OpfsRoot).getDirectory();
+      let dir = root;
+      const parts = path.split('/');
+      const name = parts.pop() ?? '';
+      try {
+        for (const part of parts) dir = await dir.getDirectoryHandle(part);
+        const file = await (await dir.getFileHandle(name)).getFile();
+        return [...new Uint8Array(await file.slice(offset, offset + len).arrayBuffer())];
+      } catch (e) {
+        if ((e as DOMException).name === 'NotFoundError') return null;
+        throw e;
+      }
+    },
+    { path, offset, len },
+  );
+  return bytes && Buffer.from(bytes);
+}
+
 export async function opfsWrite(page: Page, path: string, bytes: Uint8Array): Promise<void> {
   await page.evaluate(
     async ({ path, bytes }) => {
@@ -233,7 +277,7 @@ export async function opfsWrite(page: Page, path: string, bytes: Uint8Array): Pr
   );
 }
 
-function idbAll(page: Page, op: 'keys' | 'get' | 'put', args: { key?: string; value?: string }): Promise<unknown> {
+function idbAll(page: Page, op: 'keys' | 'get' | 'put', args: { key: string; value?: string }): Promise<unknown> {
   return page.evaluate(
     ({ op, args }) => {
       const { promise, resolve, reject } = Promise.withResolvers<unknown>();
@@ -263,7 +307,7 @@ function idbAll(page: Page, op: 'keys' | 'get' | 'put', args: { key?: string; va
 
 /** Keys of the IndexedDB store holding session snapshots. */
 export async function idbKeys(page: Page): Promise<string[]> {
-  return (await idbAll(page, 'keys', {})) as string[];
+  return (await idbAll(page, 'keys', { key: '' })) as string[];
 }
 
 /** Raw snapshot record for `sid` (null when absent). */
