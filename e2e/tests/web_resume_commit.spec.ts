@@ -44,10 +44,21 @@ test('two files: reload mid-transfer keeps the snapshot in step with disk, resum
   const blobOut = await receiverProcess(receiver, blob1, passphrase);
   await senderAccept(sender, blobOut);
 
-  // interrupt once the second file is well past its first snapshot
+  // Interrupt while the second file is under way and the first is verified
+  // and committed. Waiting for a high progress percentage races a fast
+  // runner (the whole transfer can finish between the poll and the reload);
+  // 1% plus the explicit 'transferring' check leaves the rest to resume.
   await expect
-    .poll(async () => (await fj(receiver)).files[1]?.progress ?? 0, { timeout: 120_000 })
-    .toBeGreaterThan(20);
+    .poll(
+      async () => {
+        const hook = await fj(receiver);
+        const firstVerified = hook.files[0]?.verified === true;
+        const second = hook.files[1]?.progress ?? 0;
+        return firstVerified && second >= 1 && hook.state === 'transferring' ? 1 : 0;
+      },
+      { timeout: 180_000 },
+    )
+    .toBe(1);
   const sid: string = (await fj(receiver)).sid;
   await receiver.reload();
 

@@ -1242,7 +1242,12 @@ export class Jaunt {
       } catch {
         continue; // cannot tell what it was: keep it
       }
-      if (record && !(record.completed && Date.now() - record.savedAt > RETENTION_MS)) continue;
+      if (!record) {
+        // no snapshot: a lost write or a crash before the first save, never a
+        // leftover — deleting the bytes here would destroy resumable data
+        continue;
+      }
+      if (!(record.completed && Date.now() - record.savedAt > RETENTION_MS)) continue;
       // the snapshot goes with its bytes: a resume must never find have-bits
       // for chunks that were deleted
       await root.removeEntry(name, { recursive: true }).catch(() => {});
