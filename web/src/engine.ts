@@ -1449,9 +1449,20 @@ export class Jaunt {
         }
         case 'done': {
           this.sessionCompleted = true;
-          // every file verified: nothing is left to resume, so the snapshot
-          // goes (the files stay for the download links)
-          if (this.hook.sid) void idbDelete(this.hook.sid).catch((e) => this.log(`snapshot not removed: ${e}`));
+          // every file verified: nothing is left to resume, but the record is
+          // kept (marked completed) so a later visit can sweep the files after
+          // the retention window; deleting the record here made completed
+          // sessions invisible to the sweep (and raced a reload's resume).
+          if (this.core && this.hook.sid) {
+            const record: SessionRecord = {
+              savedAt: Date.now(),
+              completed: true,
+              snapshot: this.core.snapshot(),
+            };
+            await idbPut(this.hook.sid, JSON.stringify(record)).catch((e) =>
+              this.log(`snapshot not saved: ${e}`),
+            );
+          }
           this.setState('done');
           this.pumpGen++;
           this.log('session complete');
