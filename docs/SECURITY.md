@@ -107,7 +107,7 @@ patch release whose notes carry a "Security" section.
 
 | Version | Supported |
 |:--|:--|
-| 0.2.x | yes |
+| 0.3.x | yes |
 | older | no |
 
 Releases are not signed yet; signed releases (minisign) are planned.

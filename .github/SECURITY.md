@@ -18,8 +18,8 @@ data that does not belong to you.
 
 | Version | Security fixes |
 |:--|:--|
-| 0.2.x | yes |
-| older | no — upgrade to 0.2.x |
+| 0.3.x | yes |
+| older | no — upgrade to 0.3.x |
 
 ## What to expect
 

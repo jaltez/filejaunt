@@ -1,6 +1,6 @@
 [package]
 name = "fj-relay"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "filejaunt signaling relay: room-based WebSocket relay for pairing blobs. Sees the room id and the pairing blobs (offer SDP in clear in 2-paste mode, encrypted in private mode)."
 license = "AGPL-3.0-only"

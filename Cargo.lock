@@ -831,7 +831,7 @@ checksum = "1c66915cc5391097de7a2b0b972e8505aa33c0df401fd3a6811dbdb32881ba48"
 
 [[package]]
 name = "fj-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "clap",
  "clap_complete",
@@ -852,7 +852,7 @@ dependencies = [
 
 [[package]]
 name = "fj-e2e"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64",
  "flate2",
@@ -864,7 +864,7 @@ dependencies = [
 
 [[package]]
 name = "fj-protocol"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -889,7 +889,7 @@ dependencies = [
 
 [[package]]
 name = "fj-relay"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "axum",
  "futures-util",
@@ -899,7 +899,7 @@ dependencies = [
 
 [[package]]
 name = "fj-wasm"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64",
  "fj-protocol",
@@ -917,7 +917,7 @@ dependencies = [
 
 [[package]]
 name = "fj-webrtc"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64",
  "fj-protocol",
@@ -3398,7 +3398,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "fj-protocol",
  "hex",
