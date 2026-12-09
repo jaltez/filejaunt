@@ -889,3 +889,66 @@ fn append_replay_is_idempotent() {
     );
     assert!(!l.rsp.is_failed());
 }
+
+#[test]
+fn removed_file_can_be_readded_under_same_path() {
+    let data = file_1mib();
+    let mut l = Loop::new_mode(&[("recreate.bin".into(), data)], false, true);
+    l.pump();
+    let acts = l.ini.remove_file(0).expect("remove");
+    l.apply(Role::Initiator, acts);
+    l.pump();
+    assert!(l.events_rsp.contains(&Event::FileRemoved(0)));
+
+    let restored_bytes = b"re-created after delete".to_vec();
+    let specs = vec![fj_protocol::manifest::FileSpec {
+        name: "recreate.bin".into(),
+        path: String::new(),
+        size: restored_bytes.len() as u64,
+        sha256: sha256_hex(&restored_bytes),
+        gzip: false,
+        supersedes: None,
+    }];
+    l.add_file_source(1, restored_bytes.clone());
+    let acts = l.ini.append_files(&specs).expect("re-add removed file");
+    l.apply(Role::Initiator, acts);
+    l.pump();
+
+    assert!(l.events_rsp.contains(&Event::FileDone {
+        file: 1,
+        verified: true
+    }));
+    assert_eq!(l.received_file(1), restored_bytes);
+
+    // Both snapshots with a retired + re-added path must restore cleanly.
+    let _ = Session::restore(&l.ini.snapshot()).expect("initiator snapshot restores");
+    let _ = Session::restore(&l.rsp.snapshot()).expect("responder snapshot restores");
+}
+
+#[test]
+fn initiator_with_passphrase_reuses_passphrase_with_fresh_sid() {
+    let (s1, pass1, _b1) = Session::initiator_new(SessionOpts {
+        words: 6,
+        private3: false,
+        chunk_size: 16384,
+        channels: 1,
+        sid: None,
+        offer_sdp: "v=0\r\no=- offer1\r\n".into(),
+    })
+    .unwrap();
+    let (s2, pass2, _b2) = Session::initiator_with_passphrase(
+        SessionOpts {
+            words: 6,
+            private3: false,
+            chunk_size: 16384,
+            channels: 1,
+            sid: None,
+            offer_sdp: "v=0\r\no=- offer2\r\n".into(),
+        },
+        &pass1,
+    )
+    .unwrap();
+    assert_eq!(pass1, pass2);
+    assert_ne!(s1.sid_hex(), s2.sid_hex());
+    assert_eq!(s2.epoch(), 0);
+}

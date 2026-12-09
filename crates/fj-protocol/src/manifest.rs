@@ -196,6 +196,13 @@ pub fn validate_entry(e: &FileEntry) -> Result<()> {
 impl Manifest {
     /// Full strict validation. Rejects malformed/malicious manifests.
     pub fn validate(&self) -> Result<()> {
+        self.validate_excluding(&std::collections::BTreeSet::new())
+    }
+
+    /// Strict validation that excludes `retired` ids (e.g. removed in a live
+    /// share) from the active duplicate-path check, so a file removed on the
+    /// sender can later be re-created under the same path+name.
+    pub fn validate_excluding(&self, retired: &std::collections::BTreeSet<u16>) -> Result<()> {
         if self.v != PROTOCOL_VERSION {
             return err(ErrorCode::ProtoVersion, "manifest version mismatch");
         }
@@ -209,10 +216,10 @@ impl Manifest {
             return err(ErrorCode::PathRejected, "too many files in manifest");
         }
         let mut ids = std::collections::HashSet::with_capacity(self.files.len());
-        // F4: two entries mapping to the same output path (path+name) must
-        // never silently overwrite each other on the receiver. Entries
-        // retired via `supersedes` are excluded: their replacement
-        // legitimately carries the same path.
+        // F4: two active entries mapping to the same output path (path+name)
+        // must never silently overwrite each other on the receiver. Entries
+        // retired via `supersedes` or `REMOVE` are excluded: a replacement or
+        // re-created file legitimately carries the same path.
         let superseded: std::collections::HashSet<u16> =
             self.files.iter().filter_map(|f| f.supersedes).collect();
         let mut names = std::collections::HashSet::with_capacity(self.files.len());
@@ -225,7 +232,10 @@ impl Manifest {
                     format!("duplicate file id {}", f.id),
                 );
             }
-            if !superseded.contains(&f.id) && !names.insert(normalized(&f.path, &f.name)) {
+            if !superseded.contains(&f.id)
+                && !retired.contains(&f.id)
+                && !names.insert(normalized(&f.path, &f.name))
+            {
                 return err(
                     ErrorCode::PathRejected,
                     format!("duplicate path+name {} / {}", f.path, f.name),

@@ -56,6 +56,10 @@ export class FjCore {
   senderStart(words: number, private3: boolean, offerSdp: string, channels: number): SenderStart {
     return plain(this.raw.sender_start(words, private3, offerSdp, channels)) as SenderStart;
   }
+  /** Fresh session on an existing passphrase: same code/room, new sid. */
+  senderRestart(passphrase: string, private3: boolean, offerSdp: string, channels: number): SenderStart {
+    return plain(this.raw.sender_restart(passphrase, private3, offerSdp, channels)) as SenderStart;
+  }
   receiverJoin(blob1: string, passphrase: string, answerSdp: string): string {
     return this.raw.receiver_join(blob1, passphrase, answerSdp);
   }

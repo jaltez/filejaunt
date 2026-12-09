@@ -408,6 +408,17 @@ impl Session {
     /// envelope-1. Call `set_files` before the channel opens.
     pub fn initiator_new(opts: SessionOpts) -> Result<(Session, String, String)> {
         let passphrase = words::generate(opts.words)?;
+        Self::initiator_with_passphrase(opts, &passphrase)
+    }
+
+    /// Create a fresh initiator session reusing an existing passphrase (new
+    /// sid, epoch 0, same code/room). Used to pair a different receiver after
+    /// a completed share, where resuming would have nothing left to send.
+    pub fn initiator_with_passphrase(
+        opts: SessionOpts,
+        passphrase: &str,
+    ) -> Result<(Session, String, String)> {
+        let passphrase = crate::pake::canonical_passphrase(passphrase);
         let sid = opts.sid.unwrap_or_else(crate::pake::new_sid);
         let mut s = Session::empty(Role::Initiator, sid, 0, opts.private3, &passphrase)?;
         s.chunk_size = opts.chunk_size;
@@ -770,7 +781,7 @@ impl Session {
     }
 
     pub(crate) fn set_manifest(&mut self, manifest: Manifest) -> Result<()> {
-        manifest.validate()?;
+        manifest.validate_excluding(&self.retired)?;
         // R2(c): the wire cap on one serialized manifest
         if self.role == Role::Initiator && serialized_len(&manifest) > MANIFEST_MAX_BYTES {
             return err(ErrorCode::PathRejected, "manifest too large");
@@ -2002,7 +2013,7 @@ impl Session {
             .total
             .saturating_add(entries.iter().map(|e| e.size).sum::<u64>());
         extended.files.extend(entries.iter().cloned());
-        extended.validate()?;
+        extended.validate_excluding(&self.retired)?;
         // R2: the extended manifest must stay within the wire cap
         if serialized_len(&extended) > MANIFEST_MAX_BYTES {
             return err(ErrorCode::PathRejected, "manifest too large");
@@ -2132,7 +2143,7 @@ impl Session {
             .total
             .saturating_add(entries.iter().map(|e| e.size).sum::<u64>());
         extended.files.extend(entries.iter().cloned());
-        if let Err(e) = extended.validate() {
+        if let Err(e) = extended.validate_excluding(&self.retired) {
             self.phase = Phase::Failed;
             return Ok(self.fail_pair(e.code(), e.msg()));
         }
@@ -2612,7 +2623,7 @@ impl Session {
             manifest_rx: None,
         };
         if let Some(m) = &snap.manifest {
-            m.validate()?;
+            m.validate_excluding(&s.retired)?;
             let manifest = m.clone();
             s.set_manifest(manifest).map_err(|e| {
                 Error::new(

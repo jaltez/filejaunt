@@ -11,6 +11,8 @@
 //   jaunt.hook.blob1; // paste into the other side
 export { Jaunt } from './engine';
 export type {
+  DownloadMeta,
+  Expect,
   FileView,
   JauntEvents,
   JauntHook,

@@ -61,6 +61,8 @@ export class Transport {
   private opened = false;
   private closed = false;
   private disconnectTimer: number | null = null;
+  private blobChain: Promise<void> = Promise.resolve();
+  private closeTimer: number | null = null;
 
   private constructor(pc: RTCPeerConnection, private readonly channelCount: number) {
     this.pc = pc;
@@ -135,19 +137,35 @@ export class Transport {
     this.channels.push(ch);
     ch.binaryType = 'arraybuffer';
     ch.bufferedAmountLowThreshold = BACKPRESSURE_LOW;
-    ch.onopen = () => {
-      if (!this.opened) {
+    const notifyOpen = () => {
+      if (!this.opened && !this.closed) {
         this.opened = true;
         this.onFirstOpen?.();
       }
     };
+    ch.onopen = notifyOpen;
     ch.onmessage = (e) => {
-      if (e.data instanceof ArrayBuffer) this.onFrame?.(new Uint8Array(e.data));
-      else if (e.data instanceof Blob) void e.data.arrayBuffer().then((b) => this.onFrame?.(new Uint8Array(b)));
+      if (this.closed) return;
+      if (e.data instanceof ArrayBuffer) {
+        this.onFrame?.(new Uint8Array(e.data));
+      } else if (e.data instanceof Blob) {
+        const blob = e.data;
+        this.blobChain = this.blobChain.then(async () => {
+          if (this.closed) return;
+          this.onFrame?.(new Uint8Array(await blob.arrayBuffer()));
+        });
+      }
     };
     ch.onerror = () => {
-      if (!this.opened) this.onClosed?.();
+      if (!this.opened && !this.closed) this.onClosed?.();
     };
+    // Answerer data channels may already be open when `ondatachannel` fires.
+    if (ch.readyState === 'open') notifyOpen();
+  }
+
+  /** True once at least one data channel has transitioned to open. */
+  get hasOpened(): boolean {
+    return this.opened;
   }
 
   async applyAnswer(sdp: string): Promise<void> {
@@ -198,9 +216,48 @@ export class Transport {
     }
   }
 
+  /** Detach callbacks immediately and close after pending buffered frames
+   *  (final RECEIPT / BYE) have a brief chance to flush onto the wire. */
+  drainAndClose(graceMs = 300): void {
+    if (this.closed) return;
+    this.onFrame = null;
+    this.onFirstOpen = null;
+    this.onClosed = null;
+    if (this.disconnectTimer !== null) {
+      clearTimeout(this.disconnectTimer);
+      this.disconnectTimer = null;
+    }
+    const deadline = performance.now() + graceMs;
+    const finish = () => {
+      this.closeTimer = null;
+      this.close();
+    };
+    const tick = () => {
+      if (this.closed) return;
+      const buffered = this.channels.reduce((n, c) => n + (c.readyState === 'open' ? c.bufferedAmount : 0), 0);
+      if (buffered === 0 || performance.now() >= deadline) {
+        this.closeTimer = setTimeout(finish, Math.min(150, Math.max(0, Math.round(deadline - performance.now()))));
+        return;
+      }
+      this.closeTimer = setTimeout(tick, 20);
+    };
+    this.closeTimer = setTimeout(tick, 20);
+  }
+
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    this.onFrame = null;
+    this.onFirstOpen = null;
+    this.onClosed = null;
+    if (this.disconnectTimer !== null) {
+      clearTimeout(this.disconnectTimer);
+      this.disconnectTimer = null;
+    }
+    if (this.closeTimer !== null) {
+      clearTimeout(this.closeTimer);
+      this.closeTimer = null;
+    }
     try {
       this.pc.close();
     } catch {

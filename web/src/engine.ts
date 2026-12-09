@@ -25,10 +25,17 @@ const FILE_ALL = 0xffff;
 /** Private directories of finished sessions linger this long for downloads. */
 const RETENTION_MS = 24 * 60 * 60 * 1000;
 const SESSION_DIR = 'filejaunt-';
+const CONNECT_TIMEOUT_MS = 30_000;
 
-type Expect = 'none' | 'sender-blob2' | 'sender-blob4' | 'recv-blob1' | 'recv-blob3';
+export type Expect = 'none' | 'sender-blob2' | 'sender-blob4' | 'recv-blob1' | 'recv-blob3';
 export type JauntState = 'idle' | 'pairing' | 'paired' | 'transferring' | 'done' | 'failed';
 export type JauntRole = 'sender' | 'receiver';
+
+/** Identity of a verified file passed with `JauntEvents.download`. */
+export interface DownloadMeta {
+  id: number;
+  path: string;
+}
 
 /** One manifest file as the UI should render it. */
 export interface FileView {
@@ -42,6 +49,8 @@ export interface FileView {
   sha256?: string;
   verified?: boolean;
   paused?: boolean;
+  /** Cancelled on the sender or receiver. */
+  cancelled?: boolean;
   /** Live share: the sender removed this file; the receiver keeps its copy. */
   removed?: boolean;
   /** A picked folder is the destination: the file already sits on disk there. */
@@ -67,7 +76,7 @@ export interface JauntEvents {
   filesAdded?(entries: ManifestFileJson[]): void;
   text(text: string): void;
   path(info: PathInfo | null): void;
-  download(name: string, blob: Blob): void;
+  download(name: string, blob: Blob, meta?: DownloadMeta): void;
   doctor(result: DoctorResult): void;
   /** New session state: the UI should clear its per-session views. */
   reset(): void;
@@ -94,6 +103,7 @@ export interface JauntPlayer {
   push(index: number, data: Bytes): void;
   finish(): void;
   isActive(): boolean;
+  destroy?(): void;
 }
 
 export interface JauntOptions {
@@ -152,6 +162,7 @@ interface FileRec {
   sink?: Sink;
   sinkLabel?: string;
   paused?: boolean;
+  cancelled?: boolean;
   /** Live share: removed on the sender (bytes are kept locally). */
   removed?: boolean;
 }
@@ -377,6 +388,7 @@ export class Jaunt {
 
   private core: FjCore | null = null;
   private transport: Transport | null = null;
+  private drainingTransport: Transport | null = null;
   private store: ReceiverStore | null = null;
   private player: JauntPlayer | null = null;
   private playerFileId: number | null = null;
@@ -408,10 +420,17 @@ export class Jaunt {
   private downloads: Promise<void> = Promise.resolve();
   /** Every file verified: nothing here is resumable anymore. */
   private sessionCompleted = false;
+  /** The last sender start: restarting a delivered share for a new receiver
+   *  reuses these with the same passphrase (same code/room, new sid). */
+  private senderEntries: (File | ShareEntry)[] = [];
+  private senderOpts: SendOptions = {};
+  private senderSpecs: { name: string; path: string; size: number; sha256: string; gzip: boolean }[] = [];
   /** The last retired relay channel's departure (its room slot released). */
   private relayGone: Promise<void> = Promise.resolve();
   private pumpGen = 0;
   private badgeTimer = 0;
+  private connectTimer: number | null = null;
+  private syncedAfterActive = false;
   private lastIce: IceConfig = { stunUrls: [] };
   private readonly recs: FileRec[] = [];
   /** Live folder sync (M4): watched roots and their polling loop. */
@@ -460,6 +479,50 @@ export class Jaunt {
   /** Current role (set by the UI before calling send/process). */
   get role(): JauntRole | null {
     return this.roleValue;
+  }
+
+  /** Pairing blob the engine currently expects next in manual paste mode. */
+  get expecting(): Expect {
+    return this.expect;
+  }
+
+  /** True when the sender has an active or completed share that can be
+   *  re-paired with the same passphrase. */
+  get canRestart(): boolean {
+    return this.roleValue === 'sender' && !!this.passphrase && (!!this.core || this.senderEntries.length > 0);
+  }
+
+  /** Reset the session cleanly back to idle so the host can start fresh or
+   *  switch roles/pairing modes. */
+  reset(): void {
+    this.resetSession(false);
+    this.core = null;
+    this.passphrase = '';
+    this.relayMode = false;
+    this.senderEntries = [];
+    this.senderOpts = {};
+    this.senderSpecs = [];
+    this.setState('idle');
+    this.events.path(null);
+    if (this.roleValue === 'receiver') this.expect = 'recv-blob1';
+  }
+
+  /** Remove one pre-start staged file from the watched baseline so re-picking
+   *  the folder can stage it again. */
+  unwatchEntry(path: string, name: string): void {
+    if (!path) return;
+    const slash = path.indexOf('/');
+    const rootName = slash < 0 ? path : path.slice(0, slash);
+    const sub = slash < 0 ? name : `${path.slice(slash + 1)}/${name}`;
+    for (const root of this.watched) {
+      if (root.name === rootName) root.files.delete(sub);
+    }
+  }
+
+  /** Stop watching a folder root by name (e.g. after all its staged files
+   *  were removed before the share started). */
+  unwatchRoot(name: string): void {
+    this.watched = this.watched.filter((r) => r.name !== name);
   }
 
   setRole(role: JauntRole): void {
@@ -552,8 +615,22 @@ export class Jaunt {
     }
   }
 
-  /** Re-pair the same session with a receiver after a drop (same passphrase). */
+  /** Re-pair the same session with a receiver after a drop (same passphrase).
+   *  If every active file was already verified (delivered), starts a fresh
+   *  session reusing the same passphrase so a new receiver gets every file. */
   async restart(): Promise<void> {
+    const active = this.recs.filter((r) => !r.removed && !r.cancelled);
+    const settled = active.length > 0 && active.every((r) => r.verified);
+    if (this.passphrase && (settled || this.sessionCompleted)) {
+      const freshEntries: (File | ShareEntry)[] = active
+        .filter((r): r is FileRec & { source: File } => !!r.source)
+        .map((r) => ({ file: r.source, path: r.path }));
+      const entries = freshEntries.length ? freshEntries : this.senderEntries;
+      if (entries.length) {
+        await this.exclusive(() => this.startSender(entries, this.senderOpts, true));
+        return;
+      }
+    }
     await this.restartSender();
   }
 
@@ -581,19 +658,20 @@ export class Jaunt {
   async appendFiles(entries: (File | ShareEntry)[]): Promise<boolean> {
     const items = entries.map(normalizeEntry);
     if (!items.length || !this.core || !this.transport) return false;
-    const specs: { name: string; path: string; size: number; sha256: string; gzip: boolean; supersedes?: number }[] = [];
-    for (const { file, path, supersedes } of items) {
-      const spec: { name: string; path: string; size: number; sha256: string; gzip: boolean; supersedes?: number } = {
-        name: file.name,
-        path,
-        size: file.size,
-        sha256: await this.sha256Hex(file),
-        gzip: this.gzipMode === 'on',
-      };
-      if (supersedes !== undefined) spec.supersedes = supersedes;
-      specs.push(spec);
-    }
     try {
+      const specs: { name: string; path: string; size: number; sha256: string; gzip: boolean; supersedes?: number }[] = [];
+      for (const { file, path, supersedes } of items) {
+        const spec: { name: string; path: string; size: number; sha256: string; gzip: boolean; supersedes?: number } = {
+          name: file.name,
+          path,
+          size: file.size,
+          sha256: await this.sha256Hex(file),
+          gzip: this.gzipMode === 'on',
+        };
+        if (supersedes !== undefined) spec.supersedes = supersedes;
+        specs.push(spec);
+      }
+      if (!this.core || !this.transport) return false;
       // ids continue the manifest, not the local rec list (superseded
       // receiver records are dropped, so recs.length can lag) — read the
       // current ids BEFORE the core extends the manifest
@@ -749,7 +827,7 @@ export class Jaunt {
 
   async togglePause(id: number): Promise<void> {
     const rec = this.recById(id);
-    if (!rec || !this.core) return;
+    if (!rec || !this.core || rec.verified || rec.cancelled || rec.removed) return;
     rec.paused = !rec.paused;
     if (rec.paused) this.core.pause(rec.id);
     else this.core.resume(rec.id);
@@ -759,7 +837,9 @@ export class Jaunt {
 
   async cancel(id: number): Promise<void> {
     const rec = this.recById(id);
-    if (!rec || !this.core) return;
+    if (!rec || !this.core || rec.verified || rec.cancelled || rec.removed) return;
+    rec.cancelled = true;
+    rec.paused = false;
     this.core.cancel(rec.id);
     await this.applyActions(this.take());
     this.log(`cancelled ${rec.name}`);
@@ -805,11 +885,17 @@ export class Jaunt {
   destroy(): void {
     this.pumpGen++;
     this.gen++;
-    clearInterval(this.badgeTimer);
+    this.stopBadgeLoop();
+    this.clearConnectDeadline();
     this.stopWatchPolling();
     this.retireRelay();
+    this.player?.destroy?.();
+    this.player = null;
+    this.playerFileId = null;
     this.transport?.close();
     this.transport = null;
+    this.drainingTransport?.close();
+    this.drainingTransport = null;
     void this.closeSinks();
     void this.discardSession(this.store, this.hook.sid);
   }
@@ -857,6 +943,7 @@ export class Jaunt {
         sha256: r.sha256,
         verified: r.verified,
         paused: r.paused,
+        cancelled: r.cancelled,
         removed: r.removed,
         onDisk: this.store?.mode === 'fsa' || undefined,
         sinkLabel: r.sinkLabel,
@@ -1051,12 +1138,15 @@ export class Jaunt {
   }
 
   private fail(msg: string): void {
+    this.stopBadgeLoop();
+    this.clearConnectDeadline();
     this.setState('failed');
     this.pumpGen++;
     this.gen++;
     this.log(`error: ${msg}`);
     this.retireRelay();
     this.transport?.close();
+    this.transport = null;
     void this.closeSinks();
   }
 
@@ -1262,18 +1352,28 @@ export class Jaunt {
     };
     t.onFirstOpen = () => void this.onFirstOpen(t);
     t.onClosed = () => {
-      if (this.transport !== t || this.hook.state !== 'transferring') return;
-      this.log('connection lost');
+      if (this.transport !== t) return;
+      if (this.hook.state !== 'transferring' && this.hook.state !== 'paired') return;
+      const msg =
+        this.hook.state === 'paired'
+          ? 'direct connection failed (NAT or firewall may block peer-to-peer)'
+          : 'connection lost';
+      this.log(msg);
+      this.stopBadgeLoop();
+      this.clearConnectDeadline();
       this.pumpGen++;
       this.gen++;
       this.setState('failed');
       this.retireRelay();
+      this.transport = null;
       void this.closeSinks();
     };
+    // If an inbound data channel was already open before wiring, do not miss it.
+    if (t.hasOpened) void this.onFirstOpen(t);
   }
 
   private startBadgeLoop(): void {
-    clearInterval(this.badgeTimer);
+    this.stopBadgeLoop();
     const tick = async () => {
       if (!this.transport) return;
       const info = await this.transport.pathInfo();
@@ -1283,6 +1383,30 @@ export class Jaunt {
     };
     void tick();
     this.badgeTimer = setInterval(tick, 1000);
+  }
+
+  private stopBadgeLoop(): void {
+    if (this.badgeTimer) {
+      clearInterval(this.badgeTimer);
+      this.badgeTimer = 0;
+    }
+  }
+
+  private startConnectDeadline(): void {
+    this.clearConnectDeadline();
+    const gen = this.gen;
+    this.connectTimer = setTimeout(() => {
+      this.connectTimer = null;
+      if (gen !== this.gen || this.hook.state !== 'paired') return;
+      this.fail('connection timed out waiting for the peer-to-peer channel (NAT or firewall may block direct connections)');
+    }, CONNECT_TIMEOUT_MS);
+  }
+
+  private clearConnectDeadline(): void {
+    if (this.connectTimer !== null) {
+      clearTimeout(this.connectTimer);
+      this.connectTimer = null;
+    }
   }
 
   // -- actions ----------------------------------------------------------------
@@ -1337,7 +1461,7 @@ export class Jaunt {
             }
             const record: SessionRecord = {
               savedAt: Date.now(),
-              completed: this.recs.length > 0 && this.recs.every((r) => r.verified),
+              completed: this.recs.length > 0 && this.recs.every((r) => r.verified || r.removed || r.cancelled),
               snapshot: this.core.snapshot(),
             };
             // a snapshot that cannot be stored costs resume, not the transfer
@@ -1379,9 +1503,11 @@ export class Jaunt {
             }
             if (rec.verified) this.log(`file done: ${rec.name} sha256 ${rec.sha256} verified`);
             else this.log(`file done: ${rec.name} sha256 ${rec.sha256} NOT verified`);
-            this.finalizeFile(rec);
           }
+          // Emit the updated file list BEFORE finalizeFile so hosts always
+          // see `verified: true` before the corresponding `download` event.
           this.emitFiles();
+          if (rec) this.finalizeFile(rec);
           break;
         }
         case 'receipt': {
@@ -1463,11 +1589,21 @@ export class Jaunt {
               this.log(`snapshot not saved: ${e}`),
             );
           }
+          this.stopBadgeLoop();
+          this.clearConnectDeadline();
           this.setState('done');
           this.pumpGen++;
           this.log('session complete');
           this.emitFiles();
-          this.transport?.close();
+          if (this.transport) {
+            // Detach immediately so the completed session cannot fail, then
+            // give any final RECEIPT/BYE frame a brief grace window to flush.
+            const closing = this.transport;
+            this.transport = null;
+            this.drainingTransport?.close();
+            this.drainingTransport = closing;
+            closing.drainAndClose(300);
+          }
           break;
         }
         case 'fail': {
@@ -1492,7 +1628,7 @@ export class Jaunt {
         .then(() => sink.downloadBlob())
         .then((blob) => {
           if (gen !== this.gen) return;
-          this.events.download(rec.name, blob);
+          this.events.download(rec.name, blob, { id: rec.id, path: rec.path });
           this.log(`download ready: ${rec.name} (${rec.sinkLabel ?? 'memory'})`);
         })
         .catch((e) => this.log(`download failed: ${e}`));
@@ -1552,6 +1688,15 @@ export class Jaunt {
         this.log(`action error: ${e}`);
       }
       await this.refreshManifest();
+      if (
+        this.roleValue === 'sender' &&
+        !this.syncedAfterActive &&
+        this.watched.length > 0 &&
+        this.coreActive()
+      ) {
+        this.syncedAfterActive = true;
+        void this.rescan();
+      }
     });
   }
 
@@ -1575,6 +1720,9 @@ export class Jaunt {
     const retired = new Set<number>(
       Array.isArray(debug.retired) ? debug.retired.filter((x): x is number => typeof x === 'number') : [],
     );
+    const cancelled = new Set<number>(
+      Array.isArray(debug.cancelled) ? debug.cancelled.filter((x): x is number => typeof x === 'number') : [],
+    );
     // files the core verified before a resume: it replays neither their
     // chunks nor their fileDone, so the rows are seeded from its state
     const done = new Set<number>();
@@ -1596,6 +1744,7 @@ export class Jaunt {
         wireBytes: this.restored.get(f.id)?.wireBytes ?? 0,
         sha256: done.has(f.id) ? f.sha256 : undefined,
         verified: done.has(f.id) ? true : undefined,
+        cancelled: cancelled.has(f.id) ? true : undefined,
         removed: retired.has(f.id) ? true : undefined,
       });
     }
@@ -1619,31 +1768,35 @@ export class Jaunt {
     }
   }
 
-  private async onFirstOpen(t: Transport): Promise<void> {
+  private onFirstOpen(t: Transport): void {
     if (this.transport !== t || !this.core) return;
+    this.clearConnectDeadline();
     const gen = this.gen;
-    await t.waitAllOpen();
+    // Queue onto `this.chain` SYNCHRONOUSLY before awaiting `waitAllOpen()`,
+    // so `core.onChannelOpen()` is guaranteed to run before any inbound wire
+    // frame (e.g. peer HELO on fj-0 while fj-1..fj-3 are still opening).
     this.chain = this.chain
       .catch((e) => {
         // one throwing link must not poison every later frame
         this.log(`frame pipeline error: ${e}`);
       })
       .then(async () => {
-      // the transport was replaced or torn down while its channels opened
-      if (this.transport !== t || !this.core || gen !== this.gen) return;
-      if (this.hook.state !== 'failed' && this.hook.state !== 'done') this.setState('transferring');
-      try {
-        this.core.onChannelOpen();
-      } catch (e) {
-        this.fail(String(e));
-        return;
-      }
-      // HELO (+MANIFEST) go out on every channel so per-channel ordering puts
-      // them ahead of chunks regardless of cross-channel arrival order.
-      await this.applyActions(this.take(), true);
-      this.startBadgeLoop();
-      if (this.roleValue === 'sender') void this.pump(++this.pumpGen);
-    });
+        await t.waitAllOpen();
+        // the transport was replaced or torn down while its channels opened
+        if (this.transport !== t || !this.core || gen !== this.gen) return;
+        if (this.hook.state !== 'failed' && this.hook.state !== 'done') this.setState('transferring');
+        try {
+          this.core.onChannelOpen();
+        } catch (e) {
+          this.fail(String(e));
+          return;
+        }
+        // HELO (+MANIFEST) go out on every channel so per-channel ordering puts
+        // them ahead of chunks regardless of cross-channel arrival order.
+        await this.applyActions(this.take(), true);
+        this.startBadgeLoop();
+        if (this.roleValue === 'sender') void this.pump(++this.pumpGen);
+      });
   }
 
   private async pump(gen: number): Promise<void> {
@@ -1745,6 +1898,9 @@ export class Jaunt {
   private resetSession(keepRelay: boolean): void {
     this.gen++;
     this.pumpGen++;
+    this.stopBadgeLoop();
+    this.clearConnectDeadline();
+    this.syncedAfterActive = false;
     // a finished session's bytes only served downloads that go with the reset
     const finished = this.sessionCompleted;
     const store = this.store;
@@ -1755,6 +1911,9 @@ export class Jaunt {
     if (!keepRelay) this.retireRelay();
     this.transport?.close();
     this.transport = null;
+    this.drainingTransport?.close();
+    this.drainingTransport = null;
+    this.player?.destroy?.();
     this.player = null;
     this.playerFileId = null;
     this.store = null;
@@ -1778,9 +1937,13 @@ export class Jaunt {
     this.emitFiles();
   }
 
-  private async startSender(entries: (File | ShareEntry)[], opts: SendOptions): Promise<void> {
+  private async startSender(entries: (File | ShareEntry)[], opts: SendOptions, reuse = false): Promise<void> {
     const items = entries.map(normalizeEntry);
     if (!items.length) return;
+    if (!reuse) {
+      this.senderEntries = entries;
+      this.senderOpts = opts;
+    }
     const carriedRoots = this.carryWatchedRoots(items);
     this.resetSession(false);
     const gen = this.gen;
@@ -1794,16 +1957,31 @@ export class Jaunt {
     const gzipMode = this.gzipMode;
     this.lastIce = opts.ice ?? this.getIce();
 
-    const specs: { name: string; path: string; size: number; sha256: string; gzip: boolean }[] = [];
-    for (const { file, path } of items) {
-      // hashing can take minutes: a pairing started since then wins
+    const specs: { name: string; path: string; size: number; sha256: string; gzip: boolean }[] =
+      reuse && !this.senderOpts.live && this.senderSpecs.length === items.length ? [...this.senderSpecs] : [];
+    if (!specs.length) {
+      try {
+        for (const { file, path } of items) {
+          // hashing can take minutes: a pairing started since then wins
+          if (gen !== this.gen) return;
+          specs.push({ name: file.name, path, size: file.size, sha256: await this.sha256Hex(file), gzip: gzipMode === 'on' });
+        }
+      } catch (e) {
+        if (gen === this.gen) this.fail(`cannot hash file: ${e}`);
+        return;
+      }
       if (gen !== this.gen) return;
-      specs.push({ name: file.name, path, size: file.size, sha256: await this.sha256Hex(file), gzip: gzipMode === 'on' });
+      this.senderSpecs = specs;
     }
-    if (gen !== this.gen) return;
 
     this.events.step('gathering ICE candidates…');
-    const t = await Transport.offerer(this.lastIce, this.channelCount);
+    let t: Transport;
+    try {
+      t = await Transport.offerer(this.lastIce, this.channelCount);
+    } catch (e) {
+      if (gen === this.gen) this.fail(`cannot prepare connection: ${e}`);
+      return;
+    }
     if (gen !== this.gen) {
       t.close();
       return;
@@ -1819,7 +1997,9 @@ export class Jaunt {
     this.wireTransport(t);
     let started: SenderStartResult;
     try {
-      started = this.core.senderStart(words, this.privatePairing, t.offerSdp, this.channelCount) as SenderStartResult;
+      started = (reuse
+        ? this.core.senderRestart(this.passphrase, this.privatePairing, t.offerSdp, this.channelCount)
+        : this.core.senderStart(words, this.privatePairing, t.offerSdp, this.channelCount)) as SenderStartResult;
       this.core.setFilesLive(JSON.stringify(specs), opts.live === true);
     } catch (e) {
       this.fail(String(e));
@@ -1867,18 +2047,20 @@ export class Jaunt {
       if (gen !== this.gen) return;
       const code = `fj-${room}-${this.passphrase}`;
       this.hook.code = code;
-      this.events.pairingCode(code);
-      this.events.step('send the one-line code; pairing finishes by itself');
       this.expect = 'sender-blob2';
-      this.log(`pairing ready (mode ${this.privatePairing ? 'p3' : 'p2'}, channels ${this.channelCount}, sid ${this.hook.sid}, relay room ${room})`);
+      this.events.pairingCode(code);
+      this.events.step(
+        reuse ? 'resend the one-line code; pairing finishes by itself' : 'send the one-line code; pairing finishes by itself',
+      );
+      this.log(`pairing ready (mode ${this.privatePairing ? 'p3' : 'p2'}, channels ${this.channelCount}, sid ${this.hook.sid}, relay room ${room}${reuse ? ', fresh session' : ''})`);
       void this.senderRelayExchange(relayUrl, room);
       return;
     }
     this.hook.code = '';
+    this.expect = 'sender-blob2';
     this.events.blobOut(started.blob1);
     this.events.step('paste blob-1 into the receiver, then paste its blob-2 here');
-    this.expect = 'sender-blob2';
-    this.log(`pairing ready (mode ${this.privatePairing ? 'p3' : 'p2'}, channels ${this.channelCount}, sid ${this.hook.sid})`);
+    this.log(`pairing ready (mode ${this.privatePairing ? 'p3' : 'p2'}, channels ${this.channelCount}, sid ${this.hook.sid}${reuse ? ', fresh session' : ''})`);
   }
 
   /** Relay pairing (sender side): exchange blob-1/2 (and 3/4 for p3) through
@@ -1946,7 +2128,13 @@ export class Jaunt {
     this.transport = null;
     this.setState('pairing');
     this.events.step('gathering ICE candidates…');
-    const t = await Transport.offerer(this.lastIce, this.channelCount);
+    let t: Transport;
+    try {
+      t = await Transport.offerer(this.lastIce, this.channelCount);
+    } catch (e) {
+      if (gen === this.gen) this.fail(`cannot prepare connection: ${e}`);
+      return;
+    }
     if (gen !== this.gen) {
       t.close();
       return;
@@ -1969,17 +2157,17 @@ export class Jaunt {
       if (url && room) {
         const code = `fj-${room}-${this.passphrase}`;
         this.hook.code = E2E ? code : '';
+        this.expect = 'sender-blob2';
         this.events.pairingCode(code);
         this.events.step('resend the one-line code; pairing finishes by itself');
-        this.expect = 'sender-blob2';
         this.log('resume pairing: same room (same passphrase)');
         void this.senderRelayExchange(url, room);
         return;
       }
     }
+    this.expect = 'sender-blob2';
     this.events.blobOut(blob1);
     this.events.step('paste the new blob-1 into the receiver, then paste its blob-2 here');
-    this.expect = 'sender-blob2';
     this.log('resume pairing: new blob-1 ready (same passphrase)');
   }
 
@@ -2009,7 +2197,7 @@ export class Jaunt {
     if (gen !== this.gen) return null;
     if (!this.core) this.core = await newFjCore();
     if (gen !== this.gen) return null;
-    const resuming = snapshot !== undefined;
+    let resuming = snapshot !== undefined && env.ep > 0;
     if (resuming) {
       try {
         this.core.restore(snapshot!);
@@ -2017,6 +2205,7 @@ export class Jaunt {
         this.log(`restored session ${env.sid} (epoch +1 resume)`);
       } catch (e) {
         this.log(`snapshot restore failed, starting fresh: ${e}`);
+        resuming = false;
         this.restored = new Map();
         this.core = await newFjCore();
         if (gen !== this.gen) return null;
@@ -2041,17 +2230,23 @@ export class Jaunt {
       }
       this.hook.sid = env.sid;
       if (E2E) this.hook.passphrase = pass;
+      this.expect = 'recv-blob3';
       this.events.blobOut(blob2);
       this.events.step(
         this.relayMode ? 'private pairing: exchanging blobs via the relay…' : 'paste blob-2 into the sender, then paste its blob-3 here',
       );
-      this.expect = 'recv-blob3';
       this.log('private pairing: blob-2 ready (PAKE only, no SDP in clear)');
       return blob2;
     }
 
     this.events.step('gathering ICE candidates…');
-    const t = await Transport.answerer(this.getIce(), env.sdp ?? '');
+    let t: Transport;
+    try {
+      t = await Transport.answerer(this.getIce(), env.sdp ?? '');
+    } catch (e) {
+      if (gen === this.gen) this.fail(`bad offer SDP: ${e}`);
+      return null;
+    }
     if (gen !== this.gen) {
       t.close();
       return null;
@@ -2072,12 +2267,15 @@ export class Jaunt {
     this.wireTransport(t);
     this.hook.sid = env.sid;
     if (E2E) this.hook.passphrase = pass;
+    this.expect = 'none';
     this.events.blobOut(blob2);
     this.events.step(
       this.relayMode ? 'pairing complete; connecting' : 'paste blob-2 into the sender; transfer starts when it connects',
     );
-    this.expect = 'none';
-    this.setState('paired');
+    if (this.hook.state === 'pairing') {
+      this.setState('paired');
+      this.startConnectDeadline();
+    }
     this.emitChecksum();
     this.log(`joined session ${env.sid}${resuming ? ' (resume)' : ''}`);
     return blob2;
@@ -2095,7 +2293,13 @@ export class Jaunt {
       return null;
     }
     this.events.step('gathering ICE candidates…');
-    const t = await Transport.answerer(this.getIce(), offer);
+    let t: Transport;
+    try {
+      t = await Transport.answerer(this.getIce(), offer);
+    } catch (e) {
+      if (gen === this.gen) this.fail(`bad offer SDP: ${e}`);
+      return null;
+    }
     if (gen !== this.gen) {
       t.close();
       return null;
@@ -2114,10 +2318,13 @@ export class Jaunt {
     }
     this.transport = t;
     this.wireTransport(t);
+    this.expect = 'none';
     this.events.blobOut(blob4);
     this.events.step(this.relayMode ? 'pairing complete; connecting' : 'paste blob-4 into the sender');
-    this.expect = 'none';
-    this.setState('paired');
+    if (this.hook.state === 'pairing') {
+      this.setState('paired');
+      this.startConnectDeadline();
+    }
     this.emitChecksum();
     this.log('private pairing: blob-4 ready');
     return blob4;
@@ -2152,9 +2359,9 @@ export class Jaunt {
       }
       if (this.privatePairing) {
         const blob3 = this.core.initiatorPrivateBlob3();
+        this.expect = 'sender-blob4';
         this.events.blobOut(blob3);
         this.events.step(this.relayMode ? 'private pairing: exchanging blobs via the relay…' : 'paste blob-3 into the receiver, then paste its blob-4 here');
-        this.expect = 'sender-blob4';
         this.log('private pairing: blob-3 ready');
         return blob3;
       }
@@ -2177,6 +2384,7 @@ export class Jaunt {
     if (!this.core || !this.transport) return;
     const gen = this.gen;
     const answer = this.normalizeSdp(this.core.answerSdp());
+    this.emitChecksum();
     try {
       await this.transport.applyAnswer(answer);
     } catch (e) {
@@ -2186,9 +2394,13 @@ export class Jaunt {
     // the answer landed on a transport that was since replaced
     if (gen !== this.gen) return;
     this.expect = 'none';
-    this.setState('paired');
-    this.emitChecksum();
-    this.events.step('connecting…');
+    // DataChannel may already have opened while applyAnswer awaited: never
+    // regress state from 'transferring'/'done' back to 'paired'.
+    if (this.hook.state === 'pairing') {
+      this.setState('paired');
+      this.startConnectDeadline();
+      this.events.step('connecting…');
+    }
     this.log('pairing complete; connecting');
   }
 
@@ -2206,12 +2418,12 @@ export class Jaunt {
 
 /** Best-effort parse of `FjCore.debugJson()` (our own Rust output, still
  *  never trusted blindly): only the fields the engine reads are surfaced. */
-function coreDebug(core: FjCore): { phase?: unknown; retired?: unknown; files?: unknown } {
+function coreDebug(core: FjCore): { phase?: unknown; retired?: unknown; cancelled?: unknown; files?: unknown } {
   try {
     const value: unknown = JSON.parse(core.debugJson());
     if (!value || typeof value !== 'object') return {};
     const record = value as Record<string, unknown>;
-    return { phase: record.phase, retired: record.retired, files: record.files };
+    return { phase: record.phase, retired: record.retired, cancelled: record.cancelled, files: record.files };
   } catch {
     return {};
   }

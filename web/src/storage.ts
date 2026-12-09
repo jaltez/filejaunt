@@ -47,6 +47,7 @@ export interface FjWritable {
       | { type: 'truncate'; size: number },
   ): Promise<void>;
   close(): Promise<void>;
+  abort?(): Promise<void>;
 }
 
 /** Folder mode pre-write report: entries that would replace a file already
@@ -82,11 +83,17 @@ class DirSink implements Sink {
     if (!this.writable) {
       // keepExistingData preserves chunks already on disk (resume); the
       // one-shot truncate fixes a stale larger file's tail immediately.
-      this.writable = await this.file.createWritable({ keepExistingData: true });
+      const w = await this.file.createWritable({ keepExistingData: true });
       if (!this.initialized) {
+        try {
+          await w.write({ type: 'truncate', size: this.size });
+        } catch (err) {
+          await w.abort?.().catch(() => {});
+          throw err;
+        }
         this.initialized = true;
-        await this.writable.write({ type: 'truncate', size: this.size });
       }
+      this.writable = w;
     }
     return this.writable;
   }
@@ -149,8 +156,8 @@ class MemorySink implements Sink {
 
   async readSlice(offset: number, length: number): Promise<Bytes> {
     const chunkSize = this.stored.chunkSize || 16384;
-    let out = newBytes(0);
-    let o = 0;
+    const slices: Bytes[] = [];
+    let total = 0;
     for (let i = Math.floor(offset / chunkSize); i * chunkSize < offset + length; i++) {
       const p = this.parts[i];
       if (!p) continue;
@@ -158,13 +165,15 @@ class MemorySink implements Sink {
       const end = Math.min(p.length, offset + length - i * chunkSize);
       if (end <= start) continue;
       const part = p.subarray(start, end) as Bytes;
-      const merged = newBytes(out.length + part.length);
-      merged.set(out, 0);
-      merged.set(part, out.length);
-      out = merged;
+      slices.push(part);
+      total += part.length;
+    }
+    const out = newBytes(total);
+    let o = 0;
+    for (const part of slices) {
+      out.set(part, o);
       o += part.length;
     }
-    void o;
     return out;
   }
 

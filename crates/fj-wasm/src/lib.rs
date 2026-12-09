@@ -124,6 +124,34 @@ impl FjCore {
         Ok(serde_wasm_bindgen::to_value(&v).unwrap_or(JsValue::NULL))
     }
 
+    /// Fresh sender session that reuses `passphrase` (new sid, same
+    /// code/room): "pair with a different receiver" after a completed share,
+    /// where a resume would have nothing left to send.
+    pub fn sender_restart(
+        &mut self,
+        passphrase: &str,
+        private3: bool,
+        offer_sdp: &str,
+        channels: usize,
+    ) -> Result<JsValue, JsValue> {
+        let (session, passphrase, blob1) = Session::initiator_with_passphrase(
+            SessionOpts {
+                words: 6,
+                private3,
+                chunk_size: fj_protocol::CHUNK_SIZE_DEFAULT,
+                channels: channels.clamp(1, fj_protocol::CHANNELS_MAX),
+                sid: None,
+                offer_sdp: offer_sdp.to_string(),
+            },
+            passphrase,
+        )
+        .map_err(err_js)?;
+        let sid = session.sid_hex();
+        self.session = Some(session);
+        let v = serde_json::json!({"sid": sid, "passphrase": passphrase, "blob1": blob1});
+        Ok(serde_wasm_bindgen::to_value(&v).unwrap_or(JsValue::NULL))
+    }
+
     /// Responder joins: `answer_sdp` is the browser's answer for the (clear,
     /// p2-mode) offer inside blob-1.
     pub fn receiver_join(

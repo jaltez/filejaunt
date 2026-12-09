@@ -61,6 +61,7 @@ export class StreamPlayer {
     const streamable = moov >= 0 && (mdat < 0 || moov < mdat);
     if (!streamable) {
       console.info('[media] moov at end: streaming disabled');
+      this.disable();
       return;
     }
     try {
@@ -111,12 +112,21 @@ export class StreamPlayer {
     return this.enabled && !this.failed;
   }
 
+  destroy(): void {
+    this.disable();
+    this.video.removeAttribute('src');
+    this.video.load();
+  }
+
   private disable(): void {
     if (this.failed) return;
     this.failed = true;
     this.enabled = false;
     this.video.classList.add('hide');
-    if (this.url) URL.revokeObjectURL(this.url);
+    if (this.url) {
+      URL.revokeObjectURL(this.url);
+      this.url = '';
+    }
   }
 
   private async flush(): Promise<void> {
