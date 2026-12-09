@@ -1,6 +1,6 @@
 [package]
 name = "fj-webrtc"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 description = "filejaunt WebRTC glue: webrtc-rs peer wrapper, STUN client, NAT classifier"
 license = "AGPL-3.0-only"
